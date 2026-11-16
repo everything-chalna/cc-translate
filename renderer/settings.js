@@ -8,7 +8,33 @@ const statusEl = document.getElementById("status");
 const promptInput = document.getElementById("translationPrompt");
 const promptStatus = document.getElementById("promptStatus");
 const targetLanguageInput = document.getElementById("targetLanguage");
+const cancelLoginBtn = document.getElementById("cancelLoginBtn");
+const logoutBtn = document.getElementById("logoutBtn");
+const retryModelsBtn = document.getElementById("retryModelsBtn");
 let defaultPrompt = "";
+let savedModel = "";
+let modelVersion = 0;
+let authVersion = 0;
+let authBusy = false;
+let modelSaving = false;
+function showAuthError(message) {
+  codexStatusEl.textContent = message;
+  codexStatusEl.className = "codex-status err";
+}
+function setAuthBusy(busy) {
+  authBusy = busy;
+  openaiLoginBtn.disabled = busy;
+  logoutBtn.disabled = busy;
+}
+function showModel(slug) {
+  openaiModelSelect.replaceChildren();
+  if (!slug) return;
+  const option = document.createElement("option");
+  option.value = slug;
+  option.textContent = slug;
+  openaiModelSelect.appendChild(option);
+  openaiModelSelect.value = slug;
+}
 function showSaved() {
   statusEl.textContent = "Saved";
   clearTimeout(showSaved._timer);
@@ -20,11 +46,15 @@ function refreshAccessibilityStatus(accessibility) {
 async function loadSettings() {
   try {
     const settings = await window.api.getSettings();
-    targetLanguageInput.value = settings.targetLanguage || "Korean";
+    targetLanguageInput.value = settings.targetLanguage || "Auto";
     defaultPrompt = settings.defaultTranslationPrompt;
     promptInput.value = settings.translationPrompt || defaultPrompt;
     refreshAccessibilityStatus(settings.accessibility);
-    await Promise.all([loadOpenAIModels(settings.openaiModel || ""), updateCodexStatus()]);
+    savedModel = settings.openaiModel || "";
+    showModel(savedModel);
+    const authorized = await updateCodexStatus();
+    if (authorized && !authBusy) await loadOpenAIModels(savedModel);
+    else if (!authBusy) openaiModelHint.textContent = "Sign in to load available models.";
   } catch { statusEl.textContent = "Could not load settings."; }
 }
 async function savePrompt(value, closeAfterSave = false) {
@@ -32,7 +62,9 @@ async function savePrompt(value, closeAfterSave = false) {
     const result = await window.api.saveSettings({ translationPrompt: value, ...(closeAfterSave ? { targetLanguage: targetLanguageInput.value } : {}) });
     if (result.error) throw new Error(result.error);
     promptInput.value = value.trim() || defaultPrompt;
-    promptStatus.textContent = "Saved. Applies to the next translation.";
+    promptStatus.textContent = !closeAfterSave
+      ? "Style saved. Click Save to apply any language changes."
+      : "Saved. Applies to the next translation.";
     if (closeAfterSave) window.api.closeSettings();
   } catch (err) { promptStatus.textContent = "Could not save: " + err.message; }
 }
@@ -42,28 +74,30 @@ document.getElementById("savePrompt").addEventListener("click", () => savePrompt
 document.getElementById("resetPrompt").addEventListener("click", () => savePrompt(defaultPrompt));
 accessibilityBtn.addEventListener("click", () => window.api.openAccessibilitySettings());
 window.addEventListener("focus", async () => {
-  const settings = await window.api.getSettings();
-  refreshAccessibilityStatus(settings.accessibility);
+  try { refreshAccessibilityStatus((await window.api.getSettings()).accessibility); } catch {}
 });
-loadSettings();
 
-// Populates the ChatGPT Model dropdown from the live catalog for this
-// account (see translate.js listOpenAIModels — the hardcoded model IDs this
-// used to ship with keep going stale as OpenAI retires/renames models).
-async function loadOpenAIModels(selectedSlug) {
-  if (selectedSlug) {
-    const saved = document.createElement("option");
-    saved.value = selectedSlug;
-    saved.textContent = selectedSlug;
-    openaiModelSelect.replaceChildren(saved);
-  }
+// Ignore catalog responses from an earlier login/logout or retry.
+async function loadOpenAIModels(selectedSlug = savedModel) {
+  const version = ++modelVersion;
+  openaiModelSelect.disabled = true;
+  retryModelsBtn.hidden = true;
+  showModel(selectedSlug);
   openaiModelHint.textContent = "Loading…";
   try {
     const result = await window.api.getOpenAIModels();
+    if (version !== modelVersion) return;
     if (result.error) throw new Error(result.error);
     const models = result.models || [];
-
-    openaiModelSelect.innerHTML = "";
+    if (!models.length) throw new Error("No models are available for this account.");
+    const nextSlug = models.some(m => m.slug === selectedSlug) ? selectedSlug : models[0].slug;
+    if (nextSlug !== savedModel) {
+      const saved = await window.api.saveSettings({ openaiModel: nextSlug });
+      if (version !== modelVersion) return;
+      if (saved.error) throw new Error(saved.error);
+      savedModel = nextSlug;
+    }
+    openaiModelSelect.replaceChildren();
     for (const m of models) {
       const opt = document.createElement("option");
       opt.value = m.slug;
@@ -71,68 +105,112 @@ async function loadOpenAIModels(selectedSlug) {
       opt.title = m.description;
       openaiModelSelect.appendChild(opt);
     }
-
-    // A previously-saved model no longer in the live catalog (renamed or
-    // retired, like gpt-5.4-mini was) can't actually be used — fall back to
-    // the first available model instead of reproducing the same 400.
-    const stillValid = selectedSlug && models.some((m) => m.slug === selectedSlug);
-    const nextSlug = stillValid ? selectedSlug : models[0]?.slug || "";
-
     openaiModelSelect.value = nextSlug;
-    if (nextSlug && nextSlug !== selectedSlug) {
-      await window.api.saveSettings({ openaiModel: nextSlug });
-    }
+    openaiModelSelect.disabled = false;
     openaiModelHint.textContent = "";
   } catch (err) {
+    if (version !== modelVersion) return;
+    showModel(savedModel);
     openaiModelHint.textContent = "Couldn't load model list: " + err.message;
-    openaiModelSelect.innerHTML = "";
-    if (selectedSlug) {
-      const opt = document.createElement("option");
-      opt.value = selectedSlug;
-      opt.textContent = selectedSlug;
-      openaiModelSelect.appendChild(opt);
-    }
+    retryModelsBtn.hidden = false;
   }
 }
-
+retryModelsBtn.addEventListener("click", () => loadOpenAIModels());
 openaiModelSelect.addEventListener("change", async () => {
-  await window.api.saveSettings({ openaiModel: openaiModelSelect.value });
-  showSaved();
+  if (modelSaving) return;
+  modelSaving = true;
+  openaiLoginBtn.disabled = true;
+  logoutBtn.disabled = true;
+  openaiModelSelect.disabled = true;
+  clearTimeout(showSaved._timer);
+  statusEl.textContent = "Saving…";
+  try {
+    const next = openaiModelSelect.value;
+    const result = await window.api.saveSettings({ openaiModel: next });
+    if (result.error) throw new Error(result.error);
+    savedModel = next;
+    showSaved();
+  } catch (err) {
+    openaiModelSelect.value = savedModel;
+    statusEl.textContent = "Could not save model: " + err.message;
+  } finally {
+    modelSaving = false;
+    openaiLoginBtn.disabled = authBusy;
+    logoutBtn.disabled = authBusy;
+    openaiModelSelect.disabled = authBusy || logoutBtn.hidden;
+  }
 });
 
 async function updateCodexStatus() {
+  const version = authVersion;
   try {
     const status = await window.api.getCodexStatus();
-    codexStatusEl.textContent = status.authorized ? "Connected" : "Not connected";
+    if (version !== authVersion) return false;
+    codexStatusEl.textContent = status.error || (status.authorized ? "Connected" : "Not connected");
+    logoutBtn.hidden = !status.authorized && !status.error;
     codexStatusEl.className = "codex-status " + (status.authorized ? "ok" : "err");
-    openaiLoginBtn.textContent = status.authorized ? "Reconnect" : "Sign in";
+    openaiLoginBtn.textContent = status.authorized ? "Reconnect" : status.error ? "Sign in again" : "Sign in";
+    return status.authorized;
   } catch {
-    codexStatusEl.textContent = "Connection unavailable";
-    codexStatusEl.className = "codex-status err";
+    if (version !== authVersion) return false;
+    showAuthError("Connection unavailable. Please sign in again.");
+    openaiLoginBtn.textContent = "Sign in again";
+    return false;
   }
 }
 
 openaiLoginBtn.addEventListener("click", async () => {
-  openaiLoginBtn.disabled = true;
-  openaiLoginBtn.textContent = "Opening…";
+  if (authBusy || modelSaving) return;
+  ++authVersion;
+  ++modelVersion;
+  setAuthBusy(true);
+  openaiModelSelect.disabled = true;
+  retryModelsBtn.hidden = true;
+  cancelLoginBtn.hidden = false;
+  openaiLoginBtn.textContent = "Signing in…";
   codexStatusEl.textContent = "Finish signing in in your browser.";
   codexStatusEl.className = "codex-status";
-
   try {
     const result = await window.api.loginOpenAI();
-    if (result.error) {
-      codexStatusEl.textContent = "Error: " + result.error;
-      codexStatusEl.className = "codex-status err";
-    } else {
-      loadOpenAIModels(openaiModelSelect.value);
-    }
-  } catch {
-    codexStatusEl.textContent = "Sign-in failed";
-    codexStatusEl.className = "codex-status err";
+    if (result.error) throw new Error(result.error);
+    cancelLoginBtn.hidden = true;
+    if (await updateCodexStatus()) loadOpenAIModels();
+  } catch (err) {
+    showAuthError(err.message || "Sign-in failed. Please retry.");
+    openaiLoginBtn.textContent = "Sign in again";
+    openaiModelHint.textContent = "Sign in again or retry loading models.";
+    retryModelsBtn.hidden = false;
   } finally {
-    openaiLoginBtn.disabled = false;
-    await updateCodexStatus();
+    setAuthBusy(false);
+    cancelLoginBtn.hidden = true;
   }
+});
+cancelLoginBtn.addEventListener("click", async () => {
+  try {
+    const result = await window.api.cancelOpenAILogin();
+    if (result.error) throw new Error(result.error);
+  } catch { showAuthError("Could not cancel sign-in. Close Settings or retry Cancel."); }
+});
+logoutBtn.addEventListener("click", async () => {
+  if (authBusy || modelSaving) return;
+  ++authVersion;
+  ++modelVersion;
+  setAuthBusy(true);
+  openaiModelSelect.disabled = true;
+  retryModelsBtn.hidden = true;
+  try {
+    const result = await window.api.logoutOpenAI();
+    if (result.error) throw new Error(result.error);
+    logoutBtn.hidden = true;
+    openaiLoginBtn.textContent = "Sign in";
+    codexStatusEl.className = "codex-status";
+    codexStatusEl.textContent = "Signed out of this app. Browser and Codex sessions are unchanged.";
+    showModel(savedModel);
+    openaiModelHint.textContent = "Sign in to load available models.";
+  } catch (err) {
+    showAuthError(err.message || "Could not sign out. Please retry.");
+    retryModelsBtn.hidden = false;
+  } finally { setAuthBusy(false); }
 });
 
 setInterval(async () => {
@@ -151,3 +229,5 @@ new ResizeObserver(() => {
     window.api.resizeSettings(height);
   });
 }).observe(settingsContent);
+
+loadSettings();

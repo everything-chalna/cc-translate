@@ -9,6 +9,7 @@ const translateBtn = document.getElementById("translateBtn");
 
 
 let currentSourceText = "";
+let needsSignIn = false;
 let requestId = 0; // guard against stale translation responses
 
 
@@ -31,6 +32,7 @@ window.addEventListener("resize", resizeToContent);
 // Listen for translation requests from main process
 window.api.onTranslationRequest((data) => {
   currentSourceText = data.text;
+  needsSignIn = false;
 
 
   sourcePreview.textContent =
@@ -55,6 +57,7 @@ window.api.onTranslationRequest((data) => {
 
 // Manual translate button
 translateBtn.addEventListener("click", () => {
+  if (needsSignIn) { window.api.openSettings(); needsSignIn = false; translateBtn.textContent = "Retry"; return; }
   startTranslation();
 });
 
@@ -102,6 +105,8 @@ async function startTranslation() {
 
     if (result.error) {
       if (result.error === "cancelled") return;
+      needsSignIn = result.action === "sign-in";
+      translateBtn.textContent = needsSignIn ? "Sign in again" : "Retry";
       errorMsg.textContent = result.error;
       resizeToContent();
       errorMsg.classList.remove("hidden");

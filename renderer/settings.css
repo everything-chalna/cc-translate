@@ -12,7 +12,9 @@ h2 { margin: 0; font-size: 13px; font-weight: 500; }
 .keys { display: flex; gap: 4px; }
 kbd { font: 11px -apple-system, sans-serif; padding: 6px 7px; border: 1px solid #45454e; border-bottom-width: 2px; border-radius: 5px; background: #27272e; }
 .connection, .permission { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 14px 0 22px; font-size: 12px; }
-.connection { color: #96969f; }
+.connection { color: #96969f; flex-wrap: wrap; }
+.connection span { flex: 1 1 200px; overflow-wrap: anywhere; }
+.connection button { flex-shrink: 0; }
 .permission { color: #d6bd8d; background: #242019; border: 1px solid #443b2a; border-radius: 8px; padding: 10px; }
 [hidden] { display: none !important; }
 .field { margin-top: 22px; }
@@ -28,13 +30,13 @@ button:hover { background: #35353c; }
 button:disabled { opacity: .5; cursor: default; }
 .primary { background: #eeeeF2; color: #202024; border: 0; padding: 9px 24px; font-weight: 500; }
 .primary:hover { background: #fff; }
-footer { margin-top: 14px; display: flex; justify-content: space-between; align-items: center; }
-#promptStatus, #status, .hint { color: #96969f; font-size: 11px; }
+footer { margin-top: 14px; gap: 12px; display: flex; justify-content: space-between; align-items: center; }
+#promptStatus, #status, .hint { overflow-wrap: anywhere; color: #96969f; font-size: 11px; }
 .hint:empty { display: none; }
 .ok { color: #9dcab1; }
 .err { color: #e6a29d; }
 :root { color-scheme: light; color: #242424; background: #fff; }
-.subtitle, .shortcut p, .connection, #promptStatus, #status, .hint { color: #888; }
+.subtitle, .shortcut p, .connection, #promptStatus, #status, .hint { overflow-wrap: anywhere; color: #888; }
 .shortcut { border-color: #ebebeb; background: #fafafa; }
 kbd { border-color: #ddd; background: #fff; color: #666; }
 select, textarea, input { background: #f2f2f2; border-color: #ebebeb; color: #333; }

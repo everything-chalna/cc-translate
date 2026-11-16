@@ -9,10 +9,11 @@ const {
   nativeImage,
   dialog,
   shell,
+  safeStorage,
 } = require("electron");
 const path = require("path");
 const Store = require("electron-store");
-const { translateOpenAI, getCodexToken, loginOpenAI, listOpenAIModels } = require("./translate");
+const { configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, loginOpenAI, listOpenAIModels } = require("./translate");
 const { DEFAULT_TRANSLATION_PROMPT, migrateTranslationStyle, normalizeTargetLanguage } = require("./translation-prompt");
 const doubleCopy = require("./double-copy");
 const { bindCloseShortcut } = require("./window-shortcuts");
@@ -37,9 +38,18 @@ const store = new Store({
   defaults: {
     openaiModel: "gpt-5.6-luna",
     translationPrompt: DEFAULT_TRANSLATION_PROMPT,
-    targetLanguage: "Korean",
+    targetLanguage: "Auto",
   },
 });
+
+// One-time migration of the former default; later explicit Korean choices survive.
+if (!store.get("autoTargetDefaultMigrated")) {
+  const target = store.get("targetLanguage") || "Auto";
+  if (!target || ["korean", "ko"].includes(String(target).trim().toLowerCase())) {
+    store.set("targetLanguage", "Auto");
+  }
+  store.set("autoTargetDefaultMigrated", true);
+}
 
 // Preserve custom style instructions while retiring the visible template syntax.
 const savedStyle = store.get("translationPrompt");
@@ -104,8 +114,8 @@ async function onDoubleCopy(text, cursorPoint, error) {
   if (!auth.ok) {
     if (auth.error) {
       dialog.showErrorBox(
-        "CC Translate: re-sign in required",
-        `${auth.error.message || auth.error}\n\nOpening Settings — please re-authenticate.`
+        "CC Translate: connection unavailable",
+        `${auth.error.message || auth.error}\n\nOpening Settings — check your connection or sign in again.`
       );
     }
     openSettings();
@@ -168,7 +178,7 @@ function showPopup(text, targetLangOverride, autoTranslate, cursorPoint) {
   popupWindow.setBounds(popupBounds(point, popupWidth(text.length, workArea), 150, workArea));
 
   const sendRequest = () => {
-    const defaultTarget = store.get("targetLanguage");
+    const defaultTarget = store.get("targetLanguage") || "Auto";
     popupWindow.webContents.send("translation-request", {
       text,
       targetLang: defaultTarget,
@@ -217,13 +227,14 @@ function openSettings() {
 
   settingsWindow.on("closed", () => {
     settingsWindow = null;
+    cancelOpenAILogin();
   });
 }
 
 // ─── IPC: Translation (with cancellation + streaming) ───────────────────────
 
 ipcMain.handle("translate", async (_event, text, targetLang) => {
-  targetLang = store.get("targetLanguage");
+  targetLang = store.get("targetLanguage") || "Auto";
 
   // Cancel any in-flight cloud translation
   if (currentTranslationController) {
@@ -247,18 +258,18 @@ ipcMain.handle("translate", async (_event, text, targetLang) => {
     let result;
     const codexToken = await getCodexToken();
     if (!codexToken) {
-      currentTranslationController = null;
-      return { error: 'Sign in to ChatGPT in Settings.' };
+      if (currentTranslationController === controller) currentTranslationController = null;
+      return { error: 'Sign in to ChatGPT in Settings.', action: 'sign-in' };
     }
     result = await translateOpenAI(text, codexToken, targetLang, controller.signal, sendChunk, store.get("openaiModel"), store.get("translationPrompt"));
-    currentTranslationController = null;
+    if (currentTranslationController === controller) currentTranslationController = null;
     return result;
   } catch (err) {
-    currentTranslationController = null;
+    if (currentTranslationController === controller) currentTranslationController = null;
     if (controller.signal.aborted) {
       return { error: "cancelled" };
     }
-    return { error: err.message || "Translation failed" };
+    return { error: err.message || "Translation failed. Please retry.", action: err.code === "AUTH_REQUIRED" ? "sign-in" : "retry" };
   }
 });
 
@@ -267,7 +278,7 @@ ipcMain.handle("translate", async (_event, text, targetLang) => {
 ipcMain.handle("get-settings", () => ({
   translationPrompt: store.get("translationPrompt"),
   defaultTranslationPrompt: DEFAULT_TRANSLATION_PROMPT,
-  targetLanguage: store.get("targetLanguage"),
+  targetLanguage: store.get("targetLanguage") || "Auto",
   openaiModel: store.get("openaiModel"),
   accessibility: { trusted: doubleCopy.isAccessibilityTrusted(), mode: doubleCopy.getMode() },
 }));
@@ -299,26 +310,37 @@ ipcMain.on("close-settings", (event) => {
 });
 
 ipcMain.handle("save-settings", (_event, settings) => {
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) return { error: "Invalid settings." };
+  const updates = {};
   if (settings.targetLanguage !== undefined) {
-    try { settings.targetLanguage = normalizeTargetLanguage(settings.targetLanguage); }
+    try { updates.targetLanguage = normalizeTargetLanguage(settings.targetLanguage); }
     catch (err) { return { error: err.message }; }
   }
-  if (settings.openaiModel !== undefined) store.set("openaiModel", settings.openaiModel);
+  if (settings.openaiModel !== undefined) {
+    if (typeof settings.openaiModel !== "string" || !/^[a-zA-Z0-9._:-]{1,160}$/.test(settings.openaiModel)) {
+      return { error: "Choose a valid model." };
+    }
+    updates.openaiModel = settings.openaiModel;
+  }
   if (settings.translationPrompt !== undefined) {
     if (typeof settings.translationPrompt !== "string" || settings.translationPrompt.length > 20000) {
       return { error: "Keep the translation style under 20,000 characters." };
     }
-    store.set("translationPrompt", settings.translationPrompt.trim() || DEFAULT_TRANSLATION_PROMPT);
+    updates.translationPrompt = settings.translationPrompt.trim() || DEFAULT_TRANSLATION_PROMPT;
   }
-  if (settings.targetLanguage !== undefined) store.set("targetLanguage", settings.targetLanguage);
-  return { success: true };
+  try {
+    if (Object.keys(updates).length) store.set(updates);
+    return { success: true };
+  } catch { return { error: "Could not save settings. Check disk access and retry." }; }
 });
 
 // ─── IPC: Codex Auth Status ────────────────────────────────────────────────
 
 ipcMain.handle("get-codex-status", async () => {
-  const token = await getCodexToken();
-  return { authorized: !!token };
+  try {
+    const token = await getCodexToken();
+    return { authorized: !!token };
+  } catch (err) { return { authorized: false, error: err.message }; }
 });
 
 ipcMain.handle("get-openai-models", async () => {
@@ -346,6 +368,13 @@ ipcMain.handle("openai-login", async () => {
     return { error: err.message };
   }
 });
+
+ipcMain.handle("openai-cancel", () => { cancelOpenAILogin(); return { success: true }; });
+ipcMain.handle("openai-logout", () => {
+  try { logoutOpenAI(); return { success: true }; }
+  catch { return { error: "Could not remove saved sign-in. Check disk access and retry." }; }
+});
+ipcMain.on("open-settings", openSettings);
 
 // ─── IPC: Clipboard & Popup ─────────────────────────────────────────────────
 
@@ -379,6 +408,7 @@ ipcMain.on("close-popup", () => {
 app.dock?.hide();
 
 app.whenReady().then(async () => {
+  configureAuth({ safeStorage, directory: app.getPath("userData") });
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: "CC Translate", submenu: [
       { label: "Settings…", accelerator: "Command+,", click: openSettings },
@@ -407,6 +437,7 @@ app.whenReady().then(async () => {
 app.on("second-instance", () => { if (app.isReady()) openSettings(); });
 
 app.on("will-quit", () => {
+  cancelOpenAILogin();
   doubleCopy.stop();
 });
 

@@ -27,6 +27,7 @@ test('ChatGPT translation uses the selected language and preserves UTF-8 streami
     request(options, onResponse) {
       request = options;
       const req = new EventEmitter();
+      req.setTimeout = () => {};
       req.write = (value) => { body = JSON.parse(value); };
       req.end = () => {
         const res = new PassThrough();
@@ -40,17 +41,17 @@ test('ChatGPT translation uses the selected language and preserves UTF-8 streami
     },
   };
   const sandbox = { module: { exports: {} }, Buffer, URL, URLSearchParams, process,
-    require: (name) => name === 'https' ? fakeHttps : name === './lang-detect' ? require('../lang-detect') : name === './translation-prompt' ? require('../translation-prompt') : require(name) };
+    require: (name) => name === 'https' ? fakeHttps : name === './oauth' ? require('../oauth') : name === './lang-detect' ? require('../lang-detect') : name === './translation-prompt' ? require('../translation-prompt') : require(name) };
   vm.runInNewContext(read('translate.js'), sandbox);
   const chunks = [];
   const result = await sandbox.module.exports.translateOpenAI('Hello', 'test-oauth', 'en', undefined, c => chunks.push(c), undefined, '존댓말로 번역하세요.');
   assert.equal(request.hostname, 'chatgpt.com');
   assert.equal(request.path, '/backend-api/codex/responses');
   assert.equal(request.headers.Authorization, 'Bearer test-oauth');
-  assert.match(body.instructions, /Translate the given text to English\./);
+  assert.match(body.instructions, /Translate the given text to Korean\./);
   assert.match(body.instructions, /존댓말로 번역하세요/);
   assert.equal(body.store, false);
-  assert.equal(result.targetLang, 'English');
+  assert.equal(result.targetLang, 'Korean');
   assert.equal(result.translation, '안녕하세요');
   assert.deepEqual(chunks, ['안녕하세요']);
 });
@@ -99,7 +100,7 @@ test('prompt settings persist, reset empty values, and reject invalid inputs', (
   const end = source.indexOf('// ─── IPC: Codex Auth', start);
   vm.runInNewContext(source.slice(start, end), {
     DEFAULT_TRANSLATION_PROMPT, normalizeTargetLanguage: require('../translation-prompt').normalizeTargetLanguage, ipcMain: { handle(name, fn) { handlers[name] = fn; } },
-    store: { set(key, value) { values[key] = value; } },
+    store: { set(updates) { Object.assign(values, updates); } },
   });
   const save = (translationPrompt) => handlers['save-settings'](null, { translationPrompt });
   save('존댓말로 번역하세요.');
@@ -256,4 +257,54 @@ test('Command+W closes the focused window; Control+W and plain W are untouched',
   assert.equal(closed, 1); assert.equal(prevented, 1);
   for (const input of [{}, {control:true}, {meta:true, control:true}, {control:true, type:'keyUp'}, {meta:true, shift:true}, {control:true, alt:true}, {meta:true, key:'q'}]) send(input);
   assert.equal(closed, 1); assert.equal(prevented, 1);
+});
+
+test('Auto and matching EN/KO targets choose the opposite language', () => {
+  const { resolveTargetLanguage } = require('../lang-detect');
+  for (const target of ['Auto', 'auto', 'Korean', 'ko', '한국어']) {
+    assert.equal(resolveTargetLanguage('오늘 회의 자료입니다.', target), 'English');
+  }
+  for (const target of ['Auto', 'English', 'en', 'english', '영어']) {
+    assert.equal(resolveTargetLanguage('Please review the document.', target), 'Korean');
+  }
+  assert.equal(resolveTargetLanguage('Привет мир', 'Auto'), 'Korean');
+  assert.equal(resolveTargetLanguage('¿Cómo estás?', 'Auto'), 'Korean');
+  assert.equal(resolveTargetLanguage('Hello', 'Japanese'), 'Japanese');
+  assert.equal(resolveTargetLanguage('안녕하세요', 'English'), 'English');
+});
+
+test('Hangul heuristics ignore URLs, code identifiers, numbers and normalize Jamo', () => {
+  for (const text of ['설명 https://example.com/a/very/long/english/path 123456',
+    '이 API 문서를 확인하세요', '안녕하세요'.normalize('NFD'),
+    '설명 `const verboseVariableName = 12345;`', '설명 foo.bar_very_long_identifier']) {
+    assert.equal(detectLanguage(text), 'ko', text);
+  }
+  assert.equal(detectLanguage('The Korean word 안녕 means hello in English.'), 'en');
+  assert.equal(autoTargetLang('12345 https://example.com', 'auto'), 'ko');
+  assert.equal(autoTargetLang('Hello', 'en'), 'ko');
+});
+
+test('translation 401 refreshes once; repeated 401 signs out with a clean re-login error', async () => {
+  for (const statuses of [[401, 200], [401, 401]]) {
+    let calls = 0, refreshes = 0, logouts = 0;
+    const auth = { accountId() {}, async getToken(force) { assert.equal(force, true); refreshes++; return 'new'; }, logout() { logouts++; } };
+    const fakeHttps = { request(options, respond) {
+      const req = new EventEmitter(); req.setTimeout = () => {}; req.write = () => {};
+      req.end = () => { const res = new PassThrough(); res.statusCode = statuses[calls++]; respond(res);
+        res.end(res.statusCode === 200 ? 'data: {"type":"response.output_text.delta","delta":"번역"}\n\n' : 'secret raw error'); };
+      return req;
+    } };
+    const sandbox = { module: { exports: {} }, Buffer, URL, URLSearchParams, process,
+      require(name) {
+        if (name === 'https') return fakeHttps;
+        if (name === './oauth') return { ...require('../oauth'), createOAuth: () => auth, createTokenStore: () => ({}) };
+        return name.startsWith('./') ? require('../' + name.slice(2)) : require(name);
+      } };
+    vm.runInNewContext(read('translate.js'), sandbox);
+    sandbox.module.exports.configureAuth({});
+    const result = sandbox.module.exports.translateOpenAI('Hello', 'old', 'Auto');
+    if (statuses[1] === 200) assert.equal((await result).translation, '번역');
+    else await assert.rejects(result, error => error.code === 'AUTH_REQUIRED' && !error.message.includes('secret'));
+    assert.equal(calls, 2); assert.equal(refreshes, 1); assert.equal(logouts, statuses[1] === 401 ? 1 : 0);
+  }
 });
