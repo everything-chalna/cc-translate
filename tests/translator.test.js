@@ -17,8 +17,8 @@ test('Korean detection handles syllables, decomposed Hangul and existing languag
   assert.equal(detectLanguage('Hello world'), 'en');
   assert.equal(detectLanguage('Привет мир'), 'ru');
   assert.equal(detectLanguage('¿Cómo estás?'), 'es');
-  assert.equal(autoTargetLang('Hello world', 'ko'), 'ko');
-  assert.equal(autoTargetLang('안녕하세요', 'ko'), 'en');
+  assert.equal(autoTargetLang('Hello world', ['en', 'ko']), 'ko');
+  assert.equal(autoTargetLang('안녕하세요', ['en', 'ko']), 'en');
 });
 
 test('ChatGPT translation uses the selected language and preserves UTF-8 streaming', async () => {
@@ -44,28 +44,30 @@ test('ChatGPT translation uses the selected language and preserves UTF-8 streami
     require: (name) => name === 'https' ? fakeHttps : name === './oauth' ? require('../oauth') : name === './lang-detect' ? require('../lang-detect') : name === './translation-prompt' ? require('../translation-prompt') : require(name) };
   vm.runInNewContext(read('translate.js'), sandbox);
   const chunks = [];
-  const result = await sandbox.module.exports.translateOpenAI('Hello', 'test-oauth', 'en', undefined, c => chunks.push(c), undefined, '존댓말로 번역하세요.');
+  const result = await sandbox.module.exports.translateOpenAI('Hello', 'test-oauth', ['en-KR', 'ko-KR'], undefined, c => chunks.push(c), undefined, '존댓말로 번역하세요.');
   assert.equal(request.hostname, 'chatgpt.com');
   assert.equal(request.path, '/backend-api/codex/responses');
   assert.equal(request.headers.Authorization, 'Bearer test-oauth');
   assert.match(body.instructions, /Translate the given text to Korean\./);
   assert.match(body.instructions, /존댓말로 번역하세요/);
   assert.equal(body.store, false);
+  assert.equal(body.model, 'gpt-6.1-sol');
   assert.equal(result.targetLang, 'Korean');
   assert.equal(result.translation, '안녕하세요');
   assert.deepEqual(chunks, ['안녕하세요']);
 });
 
-test('language selection is in settings, without popup labels', () => {
+test('settings has a read-only language note, without popup labels', () => {
   assert.doesNotMatch(read('renderer/popup.html'), /Korean|ChatGPT|modeBadge|target-label/);
-  assert.match(read('renderer/settings.html'), /id="targetLanguage"/);
+  assert.match(read('renderer/settings.html'), /id="systemLanguages"/);
+  assert.doesNotMatch(read('renderer/settings.html'), /id="targetLanguage"/);
   assert.doesNotMatch(read('renderer/popup.html'), /<select/);
   assert.doesNotMatch(read('renderer/popup.html'), /<option value="(?:en|ru|es)">/);
   assert.doesNotMatch(read('renderer/settings.html'), /id="(?:modeLocal|providerClaude|defaultLang|apiKey)"/);
   assert.match(read('renderer/settings.html'), /id="translationPrompt"/);
 });
 
-test('double-copy auto-translates using the stored language and closes', async () => {
+test('double-copy auto-translates without a renderer language override and closes', async () => {
   const elements = new Map();
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, { value: '', textContent: '', handlers: {},
@@ -115,9 +117,9 @@ test('prompt settings persist, reset empty values, and reject invalid inputs', (
   assert.equal(values.translationMode, undefined);
   assert.equal(values.defaultTargetLang, undefined);
   handlers['save-settings'](null, { targetLanguage: 'ja' });
-  assert.equal(values.targetLanguage, 'Japanese');
-  assert.ok(handlers['save-settings'](null, { targetLanguage: '' }).error);
-  assert.equal(values.targetLanguage, 'Japanese');
+  assert.equal(values.targetLanguage, undefined);
+  assert.equal(handlers['save-settings'](null, { targetLanguage: '' }).success, true);
+  assert.equal(values.targetLanguage, undefined);
 });
 
 test('settings exposes only the fixed shortcut and essential controls', () => {
@@ -176,10 +178,10 @@ test('popup grows with text and stays inside the display', () => {
 test('Save closes settings only after a successful save; Reset stays open', async () => {
   const source = read('renderer/settings.js');
   const start = source.indexOf('async function savePrompt(');
-  const end = source.indexOf('targetLanguageInput.addEventListener', start);
+  const end = source.indexOf('promptInput.addEventListener', start);
   let closed = 0;
   let result = { success: true };
-  const sandbox = { targetLanguageInput: {value:'Japanese'}, defaultPrompt: 'default', promptInput: { value: '' }, promptStatus: { textContent: '' },
+  const sandbox = { defaultPrompt: 'default', promptInput: { value: '' }, promptStatus: { textContent: '' },
     window: { api: { async saveSettings() { return result; }, closeSettings() { closed++; } } } };
   vm.runInNewContext(source.slice(start, end), sandbox);
   await sandbox.savePrompt('Custom prompt', true);
@@ -259,18 +261,30 @@ test('Command+W closes the focused window; Control+W and plain W are untouched',
   assert.equal(closed, 1); assert.equal(prevented, 1);
 });
 
-test('Auto and matching EN/KO targets choose the opposite language', () => {
+test('system pair deduplicates base languages in preference order and falls back to English/Korean', () => {
+  const { systemLanguagePair, languageName } = require('../lang-detect');
+  assert.deepEqual(systemLanguagePair(['en-KR', 'en-US', 'ko-KR', 'ja-JP']), ['en', 'ko']);
+  assert.deepEqual(systemLanguagePair(['ko-KR', 'en-KR']), ['ko', 'en']);
+  assert.deepEqual(systemLanguagePair(['fr-FR', 'ja-JP']), ['fr', 'ja']);
+  for (const list of [undefined, null, [], ['ja-JP'], ['en-US', 'en-GB'], ['invalid_locale', 'ko']]) {
+    assert.deepEqual(systemLanguagePair(list), ['en', 'ko']);
+  }
+  assert.equal(languageName('fr'), 'French');
+});
+
+test('system pair determines both directions and uses primary for other sources', () => {
   const { resolveTargetLanguage } = require('../lang-detect');
-  for (const target of ['Auto', 'auto', 'Korean', 'ko', '한국어']) {
-    assert.equal(resolveTargetLanguage('오늘 회의 자료입니다.', target), 'English');
+  for (const pair of [['en', 'ko'], ['ko', 'en']]) {
+    assert.equal(resolveTargetLanguage('오늘 회의 자료입니다.', pair), 'English');
+    assert.equal(resolveTargetLanguage('Please review the document.', pair), 'Korean');
   }
-  for (const target of ['Auto', 'English', 'en', 'english', '영어']) {
-    assert.equal(resolveTargetLanguage('Please review the document.', target), 'Korean');
-  }
-  assert.equal(resolveTargetLanguage('Привет мир', 'Auto'), 'Korean');
-  assert.equal(resolveTargetLanguage('¿Cómo estás?', 'Auto'), 'Korean');
-  assert.equal(resolveTargetLanguage('Hello', 'Japanese'), 'Japanese');
-  assert.equal(resolveTargetLanguage('안녕하세요', 'English'), 'English');
+  assert.equal(resolveTargetLanguage('Привет мир', ['en', 'ko']), 'English');
+  assert.equal(resolveTargetLanguage('¿Cómo estás?', ['ko', 'en']), 'Korean');
+  assert.equal(resolveTargetLanguage('こんにちは世界', ['ja', 'en']), 'English');
+  assert.equal(resolveTargetLanguage('Hello', ['ja', 'en']), 'Japanese');
+  assert.equal(resolveTargetLanguage('这是中文文本', ['zh', 'ko']), 'Korean');
+  assert.equal(resolveTargetLanguage('안녕하세요', ['zh', 'ko']), 'Chinese');
+  assert.equal(resolveTargetLanguage('Hello', ['fr', 'ja']), 'French');
 });
 
 test('Hangul heuristics ignore URLs, code identifiers, numbers and normalize Jamo', () => {
@@ -280,8 +294,8 @@ test('Hangul heuristics ignore URLs, code identifiers, numbers and normalize Jam
     assert.equal(detectLanguage(text), 'ko', text);
   }
   assert.equal(detectLanguage('The Korean word 안녕 means hello in English.'), 'en');
-  assert.equal(autoTargetLang('12345 https://example.com', 'auto'), 'ko');
-  assert.equal(autoTargetLang('Hello', 'en'), 'ko');
+  assert.equal(autoTargetLang('12345 https://example.com'), 'ko');
+  assert.equal(autoTargetLang('Hello', ['ko', 'en']), 'ko');
 });
 
 test('translation 401 refreshes once; repeated 401 signs out with a clean re-login error', async () => {
@@ -302,9 +316,67 @@ test('translation 401 refreshes once; repeated 401 signs out with a clean re-log
       } };
     vm.runInNewContext(read('translate.js'), sandbox);
     sandbox.module.exports.configureAuth({});
-    const result = sandbox.module.exports.translateOpenAI('Hello', 'old', 'Auto');
+    const result = sandbox.module.exports.translateOpenAI('Hello', 'old', ['en', 'ko']);
     if (statuses[1] === 200) assert.equal((await result).translation, '번역');
     else await assert.rejects(result, error => error.code === 'AUTH_REQUIRED' && !error.message.includes('secret'));
     assert.equal(calls, 2); assert.equal(refreshes, 1); assert.equal(logouts, statuses[1] === 401 ? 1 : 0);
   }
+});
+
+test('model catalog sends the current client version and retains every listed model', async () => {
+  const slugs = ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna',
+    'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'another-listed-model'];
+  let request;
+  const fakeHttps = { request(options, respond) {
+    request = options;
+    const req = new EventEmitter(); req.setTimeout = () => {};
+    req.end = () => {
+      const res = new PassThrough(); res.statusCode = 200; respond(res);
+      res.end(JSON.stringify({ models: [...slugs.map(slug => ({ slug, visibility: 'list' })),
+        { slug: 'hidden', visibility: 'hide' }] }));
+    };
+    return req;
+  } };
+  const sandbox = { module: { exports: {} }, require(name) {
+    if (name === 'https') return fakeHttps;
+    if (name === './oauth') return { createTokenStore: () => ({}), createOAuth: () => ({
+      getToken: async () => 'test-token', accountId: () => 'test-account',
+    }) };
+    return require('../' + name.slice(2));
+  } };
+  vm.runInNewContext(read('translate.js'), sandbox);
+  sandbox.module.exports.configureAuth({});
+  const models = await sandbox.module.exports.listOpenAIModels();
+  assert.equal(request.path, '/backend-api/codex/models?client_version=0.167.0');
+  assert.equal(request.headers['ChatGPT-Account-ID'], 'test-account');
+  assert.deepEqual(Array.from(models, model => model.slug), slugs);
+});
+
+test('main uses Mac preferences for settings and translation, ignoring saved and renderer targets', async () => {
+  const source = read('main.js');
+  const handlers = {};
+  let preferred = ['en-KR', 'ko-KR'];
+  let receivedPair;
+  const sandbox = {
+    ...require('../lang-detect'), ...require('../translation-prompt'), AbortController,
+    app: { getPreferredSystemLanguages: () => preferred },
+    ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+    store: { get: key => ({ targetLanguage: 'Japanese', openaiModel: 'gpt-6.1-sol' })[key] },
+    doubleCopy: { isAccessibilityTrusted: () => true, getMode: () => 'command-cc' },
+    currentTranslationController: null, popupWindow: null,
+    getCodexToken: async () => 'token',
+    translateOpenAI: async (text, token, pair) => { receivedPair = pair; return {}; },
+  };
+  const pairStart = source.indexOf('const getSystemLanguagePair');
+  vm.runInNewContext(source.slice(pairStart, source.indexOf('\n', pairStart)), sandbox);
+  const start = source.indexOf('ipcMain.handle("translate"');
+  const end = source.indexOf('ipcMain.handle("open-accessibility-settings"', start);
+  vm.runInNewContext(source.slice(start, end), sandbox);
+  assert.deepEqual(Array.from(handlers['get-settings']().systemLanguages), ['English', 'Korean']);
+  await handlers.translate(null, 'Hello', 'Japanese');
+  assert.deepEqual(Array.from(receivedPair), ['en', 'ko']);
+  preferred = ['ja-JP', 'en-US'];
+  await handlers.translate(null, 'こんにちは', 'Korean');
+  assert.deepEqual(Array.from(receivedPair), ['ja', 'en']);
+  assert.deepEqual(Array.from(handlers['get-settings']().systemLanguages), ['Japanese', 'English']);
 });

@@ -1,8 +1,9 @@
 const https = require("https");
-const { buildTranslationPrompt, normalizeTargetLanguage } = require("./translation-prompt");
+const { buildTranslationPrompt } = require("./translation-prompt");
 const { detectLanguage, resolveTargetLanguage } = require("./lang-detect");
 const { createOAuth, createTokenStore, reLogin } = require("./oauth");
-const DEFAULT_OPENAI_MODEL = "gpt-5.6-luna";
+const DEFAULT_OPENAI_MODEL = "gpt-6.1-sol";
+const CODEX_CLIENT_VERSION = "0.167.0";
 let auth;
 function configureAuth(options) { auth = createOAuth({ store: createTokenStore(options) }); }
 const getCodexToken = () => auth.getToken();
@@ -13,11 +14,7 @@ const logoutOpenAI = () => auth.logout();
 
 /**
  * List models available on the ChatGPT backend for the signed-in account.
- * Same endpoint Codex CLI itself uses to populate its model picker
- * (codex-rs/model-provider/src/models_endpoint.rs) — verified live against
- * this project's own account. `client_version` just needs to be high enough
- * that the backend doesn't filter out models by their minimal_client_version
- * gate; it isn't tied to any real Codex CLI release.
+ * Match the current Codex CLI version so the backend includes newer models.
  * Returns only models the account can pick from a menu (visibility "list").
  */
 async function listOpenAIModels() {
@@ -29,7 +26,7 @@ async function listOpenAIModels() {
     const req = https.request(
       {
         hostname: "chatgpt.com",
-        path: "/backend-api/codex/models?client_version=1.0.0",
+        path: `/backend-api/codex/models?client_version=${CODEX_CLIENT_VERSION}`,
         method: "GET",
         headers: {
           Authorization: "Bearer " + token,
@@ -70,13 +67,13 @@ async function listOpenAIModels() {
  *
  * @param {string} text
  * @param {string} token - OAuth access token (JWT)
- * @param {string} [targetLang]
+ * @param {string[]} [languagePair] - System preferred base language codes
  * @param {AbortSignal} [signal]
  * @param {(chunk: string) => void} [onChunk]
  * @param {string} [model] - Model ID on the ChatGPT backend
  */
-async function translateOpenAI(text, token, targetLang, signal, onChunk, model, customPrompt) {
-  targetLang = resolveTargetLanguage(text, normalizeTargetLanguage(targetLang || "Auto"));
+async function translateOpenAI(text, token, languagePair, signal, onChunk, model, customPrompt) {
+  const targetLang = resolveTargetLanguage(text, languagePair);
   if (signal?.aborted) throw new Error("Translation cancelled");
   const systemPrompt = buildTranslationPrompt(customPrompt, targetLang);
 
@@ -211,4 +208,4 @@ async function translateOpenAI(text, token, targetLang, signal, onChunk, model, 
   }
 }
 
-module.exports = { configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, forceRefreshCodexToken, loginOpenAI, listOpenAIModels };
+module.exports = { DEFAULT_OPENAI_MODEL, CODEX_CLIENT_VERSION, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, forceRefreshCodexToken, loginOpenAI, listOpenAIModels };

@@ -13,8 +13,10 @@ const {
 } = require("electron");
 const path = require("path");
 const Store = require("electron-store");
-const { configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, loginOpenAI, listOpenAIModels } = require("./translate");
-const { DEFAULT_TRANSLATION_PROMPT, migrateTranslationStyle, normalizeTargetLanguage } = require("./translation-prompt");
+const { DEFAULT_OPENAI_MODEL, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, loginOpenAI, listOpenAIModels } = require("./translate");
+const { DEFAULT_TRANSLATION_PROMPT, migrateTranslationStyle } = require("./translation-prompt");
+const { systemLanguagePair, languageName, resolveTargetLanguage } = require("./lang-detect");
+const getSystemLanguagePair = () => systemLanguagePair(app.getPreferredSystemLanguages());
 const doubleCopy = require("./double-copy");
 const { bindCloseShortcut } = require("./window-shortcuts");
 const { popupWidth, popupBounds, resizedPopupBounds } = require("./popup-layout");
@@ -36,19 +38,14 @@ app.setPath("userData", path.join(app.getPath("appData"), "translator-widget"));
 
 const store = new Store({
   defaults: {
-    openaiModel: "gpt-5.6-luna",
+    openaiModel: DEFAULT_OPENAI_MODEL,
     translationPrompt: DEFAULT_TRANSLATION_PROMPT,
-    targetLanguage: "Auto",
   },
 });
 
-// One-time migration of the former default; later explicit Korean choices survive.
-if (!store.get("autoTargetDefaultMigrated")) {
-  const target = store.get("targetLanguage") || "Auto";
-  if (!target || ["korean", "ko"].includes(String(target).trim().toLowerCase())) {
-    store.set("targetLanguage", "Auto");
-  }
-  store.set("autoTargetDefaultMigrated", true);
+// One-time migration requested by the owner; subsequent model choices survive.
+if (!store.get("openaiModel61SolMigrated")) {
+  store.set({ openaiModel: DEFAULT_OPENAI_MODEL, openaiModel61SolMigrated: true });
 }
 
 // Preserve custom style instructions while retiring the visible template syntax.
@@ -178,7 +175,7 @@ function showPopup(text, targetLangOverride, autoTranslate, cursorPoint) {
   popupWindow.setBounds(popupBounds(point, popupWidth(text.length, workArea), 150, workArea));
 
   const sendRequest = () => {
-    const defaultTarget = store.get("targetLanguage") || "Auto";
+    const defaultTarget = resolveTargetLanguage(text, getSystemLanguagePair());
     popupWindow.webContents.send("translation-request", {
       text,
       targetLang: defaultTarget,
@@ -233,8 +230,8 @@ function openSettings() {
 
 // ─── IPC: Translation (with cancellation + streaming) ───────────────────────
 
-ipcMain.handle("translate", async (_event, text, targetLang) => {
-  targetLang = store.get("targetLanguage") || "Auto";
+ipcMain.handle("translate", async (_event, text) => {
+  const languagePair = getSystemLanguagePair();
 
   // Cancel any in-flight cloud translation
   if (currentTranslationController) {
@@ -261,7 +258,7 @@ ipcMain.handle("translate", async (_event, text, targetLang) => {
       if (currentTranslationController === controller) currentTranslationController = null;
       return { error: 'Sign in to ChatGPT in Settings.', action: 'sign-in' };
     }
-    result = await translateOpenAI(text, codexToken, targetLang, controller.signal, sendChunk, store.get("openaiModel"), store.get("translationPrompt"));
+    result = await translateOpenAI(text, codexToken, languagePair, controller.signal, sendChunk, store.get("openaiModel"), store.get("translationPrompt"));
     if (currentTranslationController === controller) currentTranslationController = null;
     return result;
   } catch (err) {
@@ -278,7 +275,7 @@ ipcMain.handle("translate", async (_event, text, targetLang) => {
 ipcMain.handle("get-settings", () => ({
   translationPrompt: store.get("translationPrompt"),
   defaultTranslationPrompt: DEFAULT_TRANSLATION_PROMPT,
-  targetLanguage: store.get("targetLanguage") || "Auto",
+  systemLanguages: getSystemLanguagePair().map(languageName),
   openaiModel: store.get("openaiModel"),
   accessibility: { trusted: doubleCopy.isAccessibilityTrusted(), mode: doubleCopy.getMode() },
 }));
@@ -312,10 +309,6 @@ ipcMain.on("close-settings", (event) => {
 ipcMain.handle("save-settings", (_event, settings) => {
   if (!settings || typeof settings !== "object" || Array.isArray(settings)) return { error: "Invalid settings." };
   const updates = {};
-  if (settings.targetLanguage !== undefined) {
-    try { updates.targetLanguage = normalizeTargetLanguage(settings.targetLanguage); }
-    catch (err) { return { error: err.message }; }
-  }
   if (settings.openaiModel !== undefined) {
     if (typeof settings.openaiModel !== "string" || !/^[a-zA-Z0-9._:-]{1,160}$/.test(settings.openaiModel)) {
       return { error: "Choose a valid model." };

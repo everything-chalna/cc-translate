@@ -8,11 +8,13 @@ const LANGUAGES = {
   es: "Spanish",
   ru: "Russian",
   ko: "Korean",
+  ja: "Japanese",
+  zh: "Chinese",
 };
 
 /**
  * Detect the most likely language of the given text.
- * Returns "ru", "es", "ko", "en", or "other".
+ * Returns a base language code or "other".
  */
 function detectLanguage(text) {
   text = String(text || '').normalize('NFC')
@@ -32,8 +34,11 @@ function detectLanguage(text) {
   const cyrillicCount = (text.match(/[\u0400-\u04FF]/g) || []).length;
   if (cyrillicCount / letters.length > 0.5) return "ru";
 
-  // Non-Latin scripts are non-Korean, but must not be mistaken for English
-  // when an explicit English target is requested.
+  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) return "ja";
+  const hanCount = (text.match(/\p{Script=Han}/gu) || []).length;
+  if (hanCount / letters.length > 0.5) return "zh";
+
+  // Other non-Latin scripts must not be mistaken for English.
   const latinCount = (text.match(/\p{Script=Latin}/gu) || []).length;
   if (latinCount + hangulCount < letters.length / 2) return "other";
 
@@ -52,21 +57,31 @@ function detectLanguage(text) {
   return "en";
 }
 
-/**
- * Pick the best target language given source text and user's default target.
- * If the detected source matches the target, returns a sensible alternative.
- */
-function resolveTargetLanguage(text, target = "Auto") {
-  const source = detectLanguage(text);
-  const value = target.trim().toLowerCase();
-  if (['auto', '자동'].includes(value)) return source === 'ko' ? 'English' : 'Korean';
-  if (['en', 'english', '영어'].includes(value)) return source === 'en' ? 'Korean' : 'English';
-  if (['ko', 'korean', '한국어'].includes(value)) return source === 'ko' ? 'English' : 'Korean';
-  return target;
+// Deduplicate regional variants while preserving the Mac's preference order.
+function systemLanguagePair(preferred = []) {
+  const languages = [];
+  for (const tag of Array.isArray(preferred) ? preferred : []) {
+    try {
+      const base = new Intl.Locale(tag).language;
+      if (base !== 'und' && !languages.includes(base)) languages.push(base);
+    } catch { /* Ignore invalid locale tags. */ }
+    if (languages.length === 2) return languages;
+  }
+  return ['en', 'ko'];
 }
 
-function autoTargetLang(text, defaultTarget = 'auto') {
-  const target = resolveTargetLanguage(text, defaultTarget);
-  return ({ English: 'en', Korean: 'ko' })[target] || target;
+function languageName(code) {
+  return LANGUAGES[code] || new Intl.DisplayNames(['en'], { type: 'language' }).of(code);
 }
-module.exports = { detectLanguage, autoTargetLang, resolveTargetLanguage, LANGUAGES };
+
+function resolveTargetLanguage(text, preferred) {
+  const pair = systemLanguagePair(preferred);
+  const source = detectLanguage(text);
+  return languageName(pair.find(language => language !== source));
+}
+
+function autoTargetLang(text, preferred) {
+  const source = detectLanguage(text);
+  return systemLanguagePair(preferred).find(language => language !== source);
+}
+module.exports = { detectLanguage, autoTargetLang, resolveTargetLanguage, systemLanguagePair, languageName, LANGUAGES };

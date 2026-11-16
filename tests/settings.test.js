@@ -16,7 +16,7 @@ function screen(overrides = {}, persisted = {}) {
   for (const [, id] of read('renderer/settings.html').matchAll(/id="([^"]+)"/g)) elements.set(id, element());
   for (const id of ['logoutBtn', 'cancelLoginBtn', 'retryModelsBtn']) elements.get(id).hidden = true;
   let closed = 0;
-  const settings = { defaultTranslationPrompt: 'Default style', translationPrompt: 'Custom style', openaiModel: 'small', ...persisted };
+  const settings = { systemLanguages: ['English', 'Korean'], defaultTranslationPrompt: 'Default style', translationPrompt: 'Custom style', openaiModel: 'small', ...persisted };
   const api = {
     getSettings: async () => ({ ...settings }), getCodexStatus: async () => ({ authorized: true }),
     getOpenAIModels: async () => ({ models: [{ slug: 'small', displayName: 'Small' }, { slug: 'large', displayName: 'Large' }] }),
@@ -36,19 +36,18 @@ function screen(overrides = {}, persisted = {}) {
     click: id => elements.get(id).handlers.click(), change: id => elements.get(id).handlers.change() };
 }
 
-test('full settings script loads Auto and saved model; language/style persist across reopening', async () => {
+test('settings shows the system language pair and saved model; style persists across reopening', async () => {
   const s = screen(); await tick();
-  assert.equal(s.elements.get('targetLanguage').value, 'Auto');
+  assert.equal(s.elements.get('systemLanguages').textContent, "Translates between your Mac's two main languages: English ↔ Korean");
   assert.equal(s.elements.get('openaiModel').value, 'small');
   assert.equal(s.elements.get('openaiModel').disabled, false);
-  s.elements.get('targetLanguage').value = 'English';
   s.elements.get('translationPrompt').value = 'Formal';
   await s.click('savePrompt');
   assert.equal(s.closed(), 1);
   const reopened = screen({}, s.settings); await tick();
-  assert.equal(reopened.elements.get('targetLanguage').value, 'English');
+  assert.equal(reopened.elements.has('targetLanguage'), false);
   assert.equal(reopened.elements.get('translationPrompt').value, 'Formal');
-  assert.match(read('renderer/settings.html'), /value="Auto"/);
+  assert.doesNotMatch(read('renderer/settings.html'), /Translate to|targetLanguage/);
 });
 
 test('model changes save; failures restore the saved model and do not claim success', async () => {
@@ -121,16 +120,20 @@ test('late initial auth and model requests cannot overwrite new auth state', asy
   assert.match(s.elements.get('codexStatus').textContent, /Signed out/);
 });
 
-test('one-time Auto migration preserves custom targets and later explicit Korean choices', () => {
+test('owner model migration replaces any saved model once, then preserves later choices', () => {
   const source = read('main.js');
   const migration = source.slice(source.indexOf('// One-time migration'), source.indexOf('// Preserve custom style'));
-  for (const value of [undefined, '', 'Korean', 'ko', 'English', 'Japanese']) {
-    const values = { targetLanguage: value };
-    const store = { get: k => values[k], set: (k, v) => { values[k] = v; } };
-    vm.runInNewContext(migration, { store });
-    assert.equal(values.targetLanguage || 'Auto', ['English', 'Japanese'].includes(value) ? value : 'Auto');
-    values.targetLanguage = 'Korean'; vm.runInNewContext(migration, { store });
-    assert.equal(values.targetLanguage, 'Korean');
+  const { DEFAULT_OPENAI_MODEL } = require('../translate');
+  assert.equal(DEFAULT_OPENAI_MODEL, 'gpt-6.1-sol');
+  assert.match(source, /openaiModel: DEFAULT_OPENAI_MODEL/);
+  for (const value of [undefined, '', 'gpt-5.6-luna', 'custom-model']) {
+    const values = { openaiModel: value };
+    const store = { get: k => values[k], set: updates => Object.assign(values, updates) };
+    vm.runInNewContext(migration, { store, DEFAULT_OPENAI_MODEL });
+    assert.equal(values.openaiModel, 'gpt-6.1-sol');
+    values.openaiModel = 'later-choice';
+    vm.runInNewContext(migration, { store, DEFAULT_OPENAI_MODEL });
+    assert.equal(values.openaiModel, 'later-choice');
   }
 });
 
@@ -146,9 +149,9 @@ test('main validates all settings before writing and reports disk failure', () =
   for (const openaiModel of ['', null, {}, 'spaces forbidden']) assert.ok(save({ openaiModel }).error);
   assert.ok(save(null).error);
   assert.equal(save({ targetLanguage: 'auto', openaiModel: 'small' }).success, true);
-  assert.equal(values.targetLanguage, 'Auto');
+  assert.equal(values.targetLanguage, undefined);
   store.set = () => { throw Error('raw filesystem error'); };
-  assert.match(save({ targetLanguage: 'English' }).error, /Could not save settings/);
+  assert.match(save({ translationPrompt: 'Formal' }).error, /Could not save settings/);
 });
 
 test('every settings API call is exposed by preload and mapped to a main handler', () => {
