@@ -5,12 +5,14 @@ const { createOAuth, createTokenStore, reLogin } = require("./oauth");
 const DEFAULT_OPENAI_MODEL = "gpt-6.1-sol";
 const CODEX_CLIENT_VERSION = "0.167.0";
 let auth;
-function configureAuth(options) { auth = createOAuth({ store: createTokenStore(options) }); }
+let catalog;
+const getAccountMetadata = () => auth?.metadata() || {};
+function configureAuth(options) { catalog = null; auth = createOAuth({ store: createTokenStore(options) }); }
 const getCodexToken = () => auth.getToken();
 const forceRefreshCodexToken = () => auth.getToken(true);
-const loginOpenAI = options => auth.login(options);
+const loginOpenAI = options => { catalog = null; return auth.login(options); };
 const cancelOpenAILogin = () => auth?.cancel();
-const logoutOpenAI = () => auth.logout();
+const logoutOpenAI = () => { catalog = null; return auth.logout(); };
 
 /**
  * List models available on the ChatGPT backend for the signed-in account.
@@ -56,9 +58,19 @@ async function listOpenAIModels() {
     req.end();
   });
 
-  return (body.models || [])
+  const models = (body.models || [])
     .filter((m) => m.visibility === "list")
     .map((m) => ({ slug: m.slug, displayName: m.display_name || m.slug, description: m.description || "" }));
+  catalog = { token, models };
+  return models;
+}
+
+async function getTranslationModel(savedModel) {
+  const token = await getCodexToken();
+  if (!token) throw reLogin();
+  const models = catalog?.token === token ? catalog.models : await listOpenAIModels();
+  if (!models.length) throw new Error("No models are available for this account.");
+  return models.some(model => model.slug === savedModel) ? savedModel : models[0].slug;
 }
 
 /**
@@ -208,4 +220,4 @@ async function translateOpenAI(text, token, languagePair, signal, onChunk, model
   }
 }
 
-module.exports = { DEFAULT_OPENAI_MODEL, CODEX_CLIENT_VERSION, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, forceRefreshCodexToken, loginOpenAI, listOpenAIModels };
+module.exports = { getAccountMetadata, getTranslationModel, DEFAULT_OPENAI_MODEL, CODEX_CLIENT_VERSION, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, forceRefreshCodexToken, loginOpenAI, listOpenAIModels };

@@ -365,7 +365,8 @@ test('main uses Mac preferences for settings and translation, ignoring saved and
     doubleCopy: { isAccessibilityTrusted: () => true, getMode: () => 'command-cc' },
     currentTranslationController: null, popupWindow: null,
     getCodexToken: async () => 'token',
-    translateOpenAI: async (text, token, pair) => { receivedPair = pair; return {}; },
+    getTranslationModel: async saved => { assert.equal(saved, 'gpt-6.1-sol'); return 'session-fallback'; },
+    translateOpenAI: async (text, token, pair, signal, chunk, model) => { assert.equal(model, 'session-fallback'); receivedPair = pair; return {}; },
   };
   const pairStart = source.indexOf('const getSystemLanguagePair');
   vm.runInNewContext(source.slice(pairStart, source.indexOf('\n', pairStart)), sandbox);
@@ -379,4 +380,61 @@ test('main uses Mac preferences for settings and translation, ignoring saved and
   await handlers.translate(null, 'こんにちは', 'Korean');
   assert.deepEqual(Array.from(receivedPair), ['ja', 'en']);
   assert.deepEqual(Array.from(handlers['get-settings']().systemLanguages), ['Japanese', 'English']);
+});
+
+test('translation fallback uses the current account catalog, caches in memory, and restores saved choice on account switch', async () => {
+  let token = 'limited', requests = 0;
+  const sandbox = { module: { exports: {} }, require(name) {
+    if (name === 'https') return { request(options, respond) {
+      requests++;
+      const req = new EventEmitter(); req.setTimeout = () => {};
+      req.end = () => {
+        const res = new PassThrough(); res.statusCode = 200; respond(res);
+        const slug = token === 'limited' ? 'gpt-6-luna' : 'gpt-6.1-sol';
+        res.end(JSON.stringify({ models: [{ slug, visibility: 'list' }] }));
+      };
+      return req;
+    } };
+    if (name === './oauth') return { createTokenStore: () => ({}), createOAuth: () => ({
+      getToken: async () => token, accountId: () => token,
+    }) };
+    return require('../' + name.slice(2));
+  } };
+  vm.runInNewContext(read('translate.js'), sandbox);
+  const api = sandbox.module.exports;
+  api.configureAuth({});
+  assert.equal(await api.getTranslationModel('gpt-6.1-sol'), 'gpt-6-luna');
+  assert.equal(await api.getTranslationModel('gpt-6.1-sol'), 'gpt-6-luna');
+  assert.equal(requests, 1);
+  token = 'pro';
+  assert.equal(await api.getTranslationModel('gpt-6.1-sol'), 'gpt-6.1-sol');
+  assert.equal(requests, 2);
+});
+
+test('settings activates on ready-to-show and restores existing windows on the first request', () => {
+  const source = read('main.js'), calls = [];
+  let window;
+  const sandbox = { process: { platform: 'darwin' }, path, __dirname: '/', settingsWindow: null,
+    doubleCopy: { syncMode() {} }, bindCloseShortcut() {}, cancelOpenAILogin() {},
+    app: { show: () => calls.push('app.show'), focus: options => { assert.equal(options.steal, true); calls.push('app.focus'); } },
+    BrowserWindow: class extends EventEmitter {
+      constructor(options) { super(); assert.equal(options.show, false); window = this; }
+      isDestroyed() { return false; }
+      isMinimized() { return !!this.minimized; }
+      restore() { this.minimized = false; calls.push('restore'); }
+      show() { calls.push('show'); }
+      focus() { calls.push('focus'); }
+      loadFile() {}
+      setMenuBarVisibility() {}
+    },
+  };
+  vm.runInNewContext(source.slice(source.indexOf('function activateWindow'), source.indexOf('// Translation cancellation')), sandbox);
+  vm.runInNewContext(source.slice(source.indexOf('function openSettings'), source.indexOf('// ─── IPC: Translation')), sandbox);
+  sandbox.openSettings();
+  assert.deepEqual(calls, []);
+  window.emit('ready-to-show');
+  assert.deepEqual(calls, ['app.show', 'show', 'focus', 'app.focus']);
+  calls.length = 0; window.minimized = true;
+  sandbox.openSettings();
+  assert.deepEqual(calls, ['app.show', 'restore', 'show', 'focus', 'app.focus']);
 });

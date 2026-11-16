@@ -102,6 +102,8 @@ function createOAuth({ request = https.request, createServer = http.createServer
     try { exp = JSON.parse(Buffer.from(tokens.access_token.split('.')[1], 'base64url')).exp; } catch {}
     return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || previous.refreshToken,
       accountId: claims['https://api.openai.com/auth']?.chatgpt_account_id || previous.accountId,
+      email: claims.email || previous.email,
+      planType: claims['https://api.openai.com/auth']?.chatgpt_plan_type || previous.planType,
       expiresAt: tokens.expires_in > 0 ? Date.now() + tokens.expires_in * 1000 : exp ? exp * 1000 : Date.now() + 3600000 };
   }
   async function getToken(force = false) {
@@ -155,7 +157,7 @@ function createOAuth({ request = https.request, createServer = http.createServer
     const params = new URLSearchParams({ response_type: 'code', client_id: CLIENT_ID,
       redirect_uri: redirectUri, scope: 'openid profile email offline_access api.connectors.read api.connectors.invoke',
       code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
-      id_token_add_organizations: 'true', codex_cli_simplified_flow: 'true', state, originator: 'codex_cli_rs' });
+      prompt: 'login', id_token_add_organizations: 'true', codex_cli_simplified_flow: 'true', state, originator: 'codex_cli_rs' });
     let timer, abort;
     try {
       const code = await new Promise((resolve, reject) => {
@@ -205,13 +207,15 @@ function createOAuth({ request = https.request, createServer = http.createServer
       server.closeAllConnections?.();
     }
   }
-  function login({ openExternal }) {
+  async function login({ openExternal }) {
     if (!loginPending) {
+      logout();
       loginController = new AbortController();
       loginPending = runLogin(openExternal, loginController.signal).finally(() => { loginPending = null; loginController = null; });
     }
     return loginPending;
   }
-  return { getToken, login, logout, cancel: () => loginController?.abort(), accountId: () => cached?.accountId };
+  return { getToken, login, logout, cancel: () => loginController?.abort(), accountId: () => cached?.accountId,
+    metadata: () => ({ email: cached?.email, planType: cached?.planType }) };
 }
 module.exports = { createOAuth, createTokenStore, reLogin };

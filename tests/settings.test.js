@@ -60,20 +60,25 @@ test('model changes save; failures restore the saved model and do not claim succ
   assert.match(s.elements.get('status').textContent, /Disk unavailable/);
 });
 
-test('empty catalog and rejected fallback save preserve selection and allow retry', async () => {
-  const s = screen({ getOpenAIModels: async () => ({ models: [] }) }); await tick();
-  assert.equal(s.elements.get('openaiModel').value, 'small');
+test('missing saved model stays saved and visible until the user picks an available model', async () => {
+  const s = screen({ getOpenAIModels: async () => ({ models: [] }),
+    getCodexStatus: async () => ({ authorized: true, email: 'owner@example.com', planType: 'pro' }) }); await tick();
+  assert.equal(s.elements.get('codexStatus').textContent, 'Signed in as owner@example.com (Pro)');
   assert.equal(s.elements.get('retryModelsBtn').hidden, false);
   assert.equal(s.elements.get('openaiModel').disabled, true);
   s.api.getOpenAIModels = async () => ({ models: [{ slug: 'replacement' }] });
-  s.api.saveSettings = async () => ({ error: 'Cannot save' });
+  let saves = 0;
+  s.api.saveSettings = async updates => { saves++; Object.assign(s.settings, updates); return {}; };
   await s.click('retryModelsBtn');
+  assert.equal(saves, 0);
+  assert.equal(s.settings.openaiModel, 'small');
   assert.equal(s.elements.get('openaiModel').value, 'small');
-  assert.match(s.elements.get('openaiModelHint').textContent, /Cannot save/);
-  s.api.saveSettings = async updates => { Object.assign(s.settings, updates); return {}; };
-  await s.click('retryModelsBtn');
+  assert.equal(s.elements.get('openaiModel').disabled, false);
+  assert.equal(s.elements.get('openaiModelHint').textContent, "small isn't available for this account (plan Pro). Sign in with another account or pick a model.");
+  s.elements.get('openaiModel').value = 'replacement';
+  await s.change('openaiModel');
   assert.equal(s.settings.openaiModel, 'replacement');
-  assert.equal(s.elements.get('openaiModel').value, 'replacement');
+  assert.equal(s.elements.get('openaiModelHint').textContent, '');
 });
 
 test('sign-in errors persist; retry succeeds; sign-out updates buttons and leaves settings intact', async () => {
@@ -85,7 +90,7 @@ test('sign-in errors persist; retry succeeds; sign-out updates buttons and leave
   assert.equal(s.elements.get('cancelLoginBtn').hidden, true);
   s.api.loginOpenAI = async () => ({}); s.api.getCodexStatus = async () => ({ authorized: true });
   await s.click('openaiLoginBtn');
-  assert.equal(s.elements.get('openaiLoginBtn').textContent, 'Reconnect');
+  assert.equal(s.elements.get('openaiLoginBtn').textContent, 'Sign in again');
   assert.equal(s.elements.get('logoutBtn').hidden, false);
   await s.click('logoutBtn');
   assert.equal(s.elements.get('logoutBtn').hidden, true);
@@ -112,7 +117,7 @@ test('late initial auth and model requests cannot overwrite new auth state', asy
   const initialStatus = deferred(); let statusCalls = 0;
   const s = screen({ getCodexStatus: () => ++statusCalls === 1 ? initialStatus.promise : Promise.resolve({ authorized: true }) });
   await tick(); await s.click('openaiLoginBtn'); initialStatus.resolve({ authorized: false }); await tick();
-  assert.equal(s.elements.get('codexStatus').textContent, 'Connected');
+  assert.match(s.elements.get('codexStatus').textContent, /Connected/);
   const catalog = deferred(); s.api.getOpenAIModels = () => catalog.promise;
   const pending = s.click('retryModelsBtn'); await s.click('logoutBtn');
   catalog.resolve({ models: [{ slug: 'obsolete' }] }); await pending;

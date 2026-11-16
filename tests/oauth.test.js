@@ -52,6 +52,7 @@ test('PKCE code exchange uses matching state, redirect and S256 verifier, closes
   await f.auth.login({ openExternal(url) { params = new URL(url).searchParams; f.redirect(url); } });
   const request = f.requests[0];
   assert.equal(params.get('response_type'), 'code');
+  assert.equal(params.get('prompt'), 'login');
   assert.equal(params.get('code_challenge_method'), 'S256');
   assert.equal(request.body.get('redirect_uri'), params.get('redirect_uri'));
   assert.equal(crypto.createHash('sha256').update(request.body.get('code_verifier')).digest('base64url'), params.get('code_challenge'));
@@ -165,4 +166,29 @@ test('real loopback cancellation releases its listening port', async t => {
     if (bindError?.code === 'EPERM' || bindError?.code === 'EACCES') { t.skip(`Loopback binding unavailable: ${bindError.code}`); return; }
     throw err;
   }
+});
+
+const idToken = claims => 'header.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.signature';
+test('account metadata is persisted from ID claims and retained on refresh without an ID token', async () => {
+  const f = fixture({ response: { access_token: 'new', refresh_token: 'refresh', expires_in: 3600,
+    id_token: idToken({ email: 'owner@example.com', 'https://api.openai.com/auth': { chatgpt_account_id: 'account', chatgpt_plan_type: 'pro' } }) } });
+  await f.auth.login({ openExternal(url) { f.redirect(url); } });
+  assert.deepEqual(f.auth.metadata(), { email: 'owner@example.com', planType: 'pro' });
+  assert.equal(f.store.value.email, 'owner@example.com');
+  assert.equal(f.store.value.planType, 'pro');
+  const refreshed = fixture({ tokens: { ...f.store.value, expiresAt: 1 } });
+  await refreshed.auth.getToken();
+  assert.deepEqual(refreshed.auth.metadata(), f.auth.metadata());
+});
+
+test('explicit login clears old credentials before opening browser, including on failure', async () => {
+  const f = fixture({ tokens: { accessToken: 'old', expiresAt: Date.now() + 3600000, email: 'old@example.com', planType: 'pro' } });
+  assert.equal(await f.auth.getToken(), 'old');
+  await assert.rejects(f.auth.login({ async openExternal() {
+    assert.equal(f.store.value, null);
+    assert.equal(await f.auth.getToken(), null);
+    throw Error('browser unavailable');
+  } }), { code: 'BROWSER' });
+  assert.equal(f.store.value, null);
+  assert.equal(f.auth.metadata().email, undefined);
 });

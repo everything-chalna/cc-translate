@@ -13,6 +13,8 @@ const logoutBtn = document.getElementById("logoutBtn");
 const retryModelsBtn = document.getElementById("retryModelsBtn");
 let defaultPrompt = "";
 let savedModel = "";
+let planType = "unknown";
+const planLabel = value => value ? value.charAt(0).toUpperCase() + value.slice(1) : "unknown";
 let modelVersion = 0;
 let authVersion = 0;
 let authBusy = false;
@@ -89,14 +91,9 @@ async function loadOpenAIModels(selectedSlug = savedModel) {
     if (result.error) throw new Error(result.error);
     const models = result.models || [];
     if (!models.length) throw new Error("No models are available for this account.");
-    const nextSlug = models.some(m => m.slug === selectedSlug) ? selectedSlug : models[0].slug;
-    if (nextSlug !== savedModel) {
-      const saved = await window.api.saveSettings({ openaiModel: nextSlug });
-      if (version !== modelVersion) return;
-      if (saved.error) throw new Error(saved.error);
-      savedModel = nextSlug;
-    }
-    openaiModelSelect.replaceChildren();
+    const available = models.some(m => m.slug === selectedSlug);
+    showModel(available ? "" : selectedSlug);
+    if (!available && selectedSlug) openaiModelSelect.children[0].disabled = true;
     for (const m of models) {
       const opt = document.createElement("option");
       opt.value = m.slug;
@@ -104,9 +101,11 @@ async function loadOpenAIModels(selectedSlug = savedModel) {
       opt.title = m.description;
       openaiModelSelect.appendChild(opt);
     }
-    openaiModelSelect.value = nextSlug;
+    openaiModelSelect.value = selectedSlug || models[0].slug;
     openaiModelSelect.disabled = false;
-    openaiModelHint.textContent = "";
+    openaiModelHint.textContent = !available && selectedSlug
+      ? `${selectedSlug} isn't available for this account (plan ${planType}). Sign in with another account or pick a model.`
+      : "";
   } catch (err) {
     if (version !== modelVersion) return;
     showModel(savedModel);
@@ -128,6 +127,7 @@ openaiModelSelect.addEventListener("change", async () => {
     const result = await window.api.saveSettings({ openaiModel: next });
     if (result.error) throw new Error(result.error);
     savedModel = next;
+    openaiModelHint.textContent = "";
     showSaved();
   } catch (err) {
     openaiModelSelect.value = savedModel;
@@ -145,10 +145,13 @@ async function updateCodexStatus() {
   try {
     const status = await window.api.getCodexStatus();
     if (version !== authVersion) return false;
-    codexStatusEl.textContent = status.error || (status.authorized ? "Connected" : "Not connected");
+    planType = planLabel(status.planType);
+    codexStatusEl.textContent = status.error || (status.authorized
+      ? status.email ? `Signed in as ${status.email} (${planType})` : "Connected — sign in again to show account details"
+      : "Not connected");
     logoutBtn.hidden = !status.authorized && !status.error;
     codexStatusEl.className = "codex-status " + (status.authorized ? "ok" : "err");
-    openaiLoginBtn.textContent = status.authorized ? "Reconnect" : status.error ? "Sign in again" : "Sign in";
+    openaiLoginBtn.textContent = status.authorized ? "Sign in again" : status.error ? "Sign in again" : "Sign in";
     return status.authorized;
   } catch {
     if (version !== authVersion) return false;

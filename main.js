@@ -13,7 +13,7 @@ const {
 } = require("electron");
 const path = require("path");
 const Store = require("electron-store");
-const { DEFAULT_OPENAI_MODEL, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, loginOpenAI, listOpenAIModels } = require("./translate");
+const { getAccountMetadata, getTranslationModel, DEFAULT_OPENAI_MODEL, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, loginOpenAI, listOpenAIModels } = require("./translate");
 const { DEFAULT_TRANSLATION_PROMPT, migrateTranslationStyle } = require("./translation-prompt");
 const { systemLanguagePair, languageName, resolveTargetLanguage } = require("./lang-detect");
 const getSystemLanguagePair = () => systemLanguagePair(app.getPreferredSystemLanguages());
@@ -59,6 +59,16 @@ let tray = null;
 let popupWindow = null;
 let settingsWindow = null;
 let popupBusy = false;
+let popupReady = false;
+
+function activateWindow(window) {
+  if (window.isDestroyed()) return;
+  if (process.platform === "darwin") app.show();
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+  app.focus({ steal: true });
+}
 
 // Translation cancellation
 let currentTranslationController = null;
@@ -125,6 +135,7 @@ async function onDoubleCopy(text, cursorPoint, error) {
 // ─── Popup Window ───────────────────────────────────────────────────────────
 
 function createPopupWindow() {
+  popupReady = false;
   const w = 360;
   const h = 150;
 
@@ -155,6 +166,7 @@ function createPopupWindow() {
     popupBusy = false;
     popupWindow.hide();
   });
+  popupWindow.once("ready-to-show", () => { popupReady = true; });
   popupWindow.loadFile(path.join(__dirname, "renderer", "popup.html"));
 
   // Keep the result visible while content-driven resizing changes focus.
@@ -183,13 +195,15 @@ function showPopup(text, targetLangOverride, autoTranslate, cursorPoint) {
     });
   };
 
+  const window = popupWindow;
+  if (!popupReady) window.once("ready-to-show", () => activateWindow(window));
+  else activateWindow(window);
+
   if (popupWindow.webContents.isLoading()) {
     popupWindow.webContents.once("did-finish-load", () => {
-      popupWindow.show();
       sendRequest();
     });
   } else {
-    popupWindow.show();
     sendRequest();
   }
 }
@@ -200,7 +214,7 @@ function openSettings() {
   doubleCopy.syncMode();
 
   if (settingsWindow && !settingsWindow.isDestroyed()) {
-    settingsWindow.focus();
+    activateWindow(settingsWindow);
     return;
   }
 
@@ -208,6 +222,7 @@ function openSettings() {
     width: 480,
     height: 574,
     title: "CC Translate Settings",
+    show: false,
     resizable: false,
     minimizable: false,
     maximizable: false,
@@ -218,6 +233,8 @@ function openSettings() {
     },
   });
 
+  const window = settingsWindow;
+  window.once("ready-to-show", () => activateWindow(window));
   bindCloseShortcut(settingsWindow, () => settingsWindow.close());
   settingsWindow.loadFile(path.join(__dirname, "renderer", "settings.html"));
   settingsWindow.setMenuBarVisibility(false);
@@ -258,7 +275,8 @@ ipcMain.handle("translate", async (_event, text) => {
       if (currentTranslationController === controller) currentTranslationController = null;
       return { error: 'Sign in to ChatGPT in Settings.', action: 'sign-in' };
     }
-    result = await translateOpenAI(text, codexToken, languagePair, controller.signal, sendChunk, store.get("openaiModel"), store.get("translationPrompt"));
+    const model = await getTranslationModel(store.get("openaiModel"));
+    result = await translateOpenAI(text, codexToken, languagePair, controller.signal, sendChunk, model, store.get("translationPrompt"));
     if (currentTranslationController === controller) currentTranslationController = null;
     return result;
   } catch (err) {
@@ -332,7 +350,7 @@ ipcMain.handle("save-settings", (_event, settings) => {
 ipcMain.handle("get-codex-status", async () => {
   try {
     const token = await getCodexToken();
-    return { authorized: !!token };
+    return { authorized: !!token, ...(token ? getAccountMetadata() : {}) };
   } catch (err) { return { authorized: false, error: err.message }; }
 });
 
