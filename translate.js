@@ -2,7 +2,7 @@ const https = require("https");
 const { buildTranslationPrompt } = require("./translation-prompt");
 const { detectLanguage, resolveTargetLanguage } = require("./lang-detect");
 const { createOAuth, createTokenStore, reLogin } = require("./oauth");
-const DEFAULT_OPENAI_MODEL = "gpt-6.1-sol";
+const { resolveModel } = require("./model-selection");
 const CODEX_CLIENT_VERSION = "0.167.0";
 let auth;
 let catalog;
@@ -65,12 +65,12 @@ async function listOpenAIModels() {
   return models;
 }
 
-async function getTranslationModel(savedModel) {
+async function getTranslationModel(savedModel, explicitChoice = false) {
   const token = await getCodexToken();
   if (!token) throw reLogin();
   const models = catalog?.token === token ? catalog.models : await listOpenAIModels();
   if (!models.length) throw new Error("No models are available for this account.");
-  return models.some(model => model.slug === savedModel) ? savedModel : models[0].slug;
+  return resolveModel(models, savedModel, explicitChoice);
 }
 
 /**
@@ -89,13 +89,14 @@ async function translateOpenAI(text, token, languagePair, signal, onChunk, model
   if (signal?.aborted) throw new Error("Translation cancelled");
   const systemPrompt = buildTranslationPrompt(customPrompt, targetLang);
 
+  model = model || await getTranslationModel();
   let retried = false;
 
   const doTranslate = async (key) => {
     if (signal?.aborted) throw new Error("Translation cancelled");
     const accountId = auth?.accountId();
     const body = JSON.stringify({
-      model: model || DEFAULT_OPENAI_MODEL,
+      model,
       instructions: systemPrompt,
       input: [{ role: "user", content: text }],
       store: false,
@@ -220,4 +221,4 @@ async function translateOpenAI(text, token, languagePair, signal, onChunk, model
   }
 }
 
-module.exports = { getAccountMetadata, getTranslationModel, DEFAULT_OPENAI_MODEL, CODEX_CLIENT_VERSION, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, forceRefreshCodexToken, loginOpenAI, listOpenAIModels };
+module.exports = { getAccountMetadata, getTranslationModel, CODEX_CLIENT_VERSION, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, forceRefreshCodexToken, loginOpenAI, listOpenAIModels };

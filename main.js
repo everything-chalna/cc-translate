@@ -13,7 +13,7 @@ const {
 } = require("electron");
 const path = require("path");
 const Store = require("electron-store");
-const { getAccountMetadata, getTranslationModel, DEFAULT_OPENAI_MODEL, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, loginOpenAI, listOpenAIModels } = require("./translate");
+const { getAccountMetadata, getTranslationModel, configureAuth, cancelOpenAILogin, logoutOpenAI, translateOpenAI, getCodexToken, loginOpenAI, listOpenAIModels } = require("./translate");
 const { DEFAULT_TRANSLATION_PROMPT, migrateTranslationStyle } = require("./translation-prompt");
 const { systemLanguagePair, languageName, resolveTargetLanguage } = require("./lang-detect");
 const getSystemLanguagePair = () => systemLanguagePair(app.getPreferredSystemLanguages());
@@ -38,14 +38,21 @@ app.setPath("userData", path.join(app.getPath("appData"), "translator-widget"));
 
 const store = new Store({
   defaults: {
-    openaiModel: DEFAULT_OPENAI_MODEL,
+    openaiModel: "",
+    openaiModelExplicit: false,
     translationPrompt: DEFAULT_TRANSLATION_PROMPT,
   },
 });
 
-// One-time migration requested by the owner; subsequent model choices survive.
-if (!store.get("openaiModel61SolMigrated")) {
-  store.set({ openaiModel: DEFAULT_OPENAI_MODEL, openaiModel61SolMigrated: true });
+// One-time migration: retire the forced Sol default and retain other saved choices.
+if (!store.get("openaiModelMidTierMigrated")) {
+  const savedModel = store.get("openaiModel");
+  const explicit = store.get("openaiModelExplicit") || Boolean(savedModel && savedModel !== "gpt-6.1-sol");
+  store.set({
+    openaiModel: explicit ? savedModel : "",
+    openaiModelExplicit: explicit,
+    openaiModelMidTierMigrated: true,
+  });
 }
 
 // Preserve custom style instructions while retiring the visible template syntax.
@@ -275,7 +282,7 @@ ipcMain.handle("translate", async (_event, text) => {
       if (currentTranslationController === controller) currentTranslationController = null;
       return { error: 'Sign in to ChatGPT in Settings.', action: 'sign-in' };
     }
-    const model = await getTranslationModel(store.get("openaiModel"));
+    const model = await getTranslationModel(store.get("openaiModel"), store.get("openaiModelExplicit"));
     result = await translateOpenAI(text, codexToken, languagePair, controller.signal, sendChunk, model, store.get("translationPrompt"));
     if (currentTranslationController === controller) currentTranslationController = null;
     return result;
@@ -295,6 +302,7 @@ ipcMain.handle("get-settings", () => ({
   defaultTranslationPrompt: DEFAULT_TRANSLATION_PROMPT,
   systemLanguages: getSystemLanguagePair().map(languageName),
   openaiModel: store.get("openaiModel"),
+  openaiModelExplicit: store.get("openaiModelExplicit"),
   accessibility: { trusted: doubleCopy.isAccessibilityTrusted(), mode: doubleCopy.getMode() },
 }));
 
@@ -332,6 +340,7 @@ ipcMain.handle("save-settings", (_event, settings) => {
       return { error: "Choose a valid model." };
     }
     updates.openaiModel = settings.openaiModel;
+    updates.openaiModelExplicit = true;
   }
   if (settings.translationPrompt !== undefined) {
     if (typeof settings.translationPrompt !== "string" || settings.translationPrompt.length > 20000) {

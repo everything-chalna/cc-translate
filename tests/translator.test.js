@@ -41,17 +41,17 @@ test('ChatGPT translation uses the selected language and preserves UTF-8 streami
     },
   };
   const sandbox = { module: { exports: {} }, Buffer, URL, URLSearchParams, process,
-    require: (name) => name === 'https' ? fakeHttps : name === './oauth' ? require('../oauth') : name === './lang-detect' ? require('../lang-detect') : name === './translation-prompt' ? require('../translation-prompt') : require(name) };
+    require: (name) => name === 'https' ? fakeHttps : name === './oauth' ? require('../oauth') : name === './lang-detect' ? require('../lang-detect') : name === './translation-prompt' ? require('../translation-prompt') : name === './model-selection' ? require('../model-selection') : require(name) };
   vm.runInNewContext(read('translate.js'), sandbox);
   const chunks = [];
-  const result = await sandbox.module.exports.translateOpenAI('Hello', 'test-oauth', ['en-KR', 'ko-KR'], undefined, c => chunks.push(c), undefined, '존댓말로 번역하세요.');
+  const result = await sandbox.module.exports.translateOpenAI('Hello', 'test-oauth', ['en-KR', 'ko-KR'], undefined, c => chunks.push(c), 'gpt-6.1-terra', '존댓말로 번역하세요.');
   assert.equal(request.hostname, 'chatgpt.com');
   assert.equal(request.path, '/backend-api/codex/responses');
   assert.equal(request.headers.Authorization, 'Bearer test-oauth');
   assert.match(body.instructions, /Translate the given text to Korean\./);
   assert.match(body.instructions, /존댓말로 번역하세요/);
   assert.equal(body.store, false);
-  assert.equal(body.model, 'gpt-6.1-sol');
+  assert.equal(body.model, 'gpt-6.1-terra');
   assert.equal(result.targetLang, 'Korean');
   assert.equal(result.translation, '안녕하세요');
   assert.deepEqual(chunks, ['안녕하세요']);
@@ -316,7 +316,7 @@ test('translation 401 refreshes once; repeated 401 signs out with a clean re-log
       } };
     vm.runInNewContext(read('translate.js'), sandbox);
     sandbox.module.exports.configureAuth({});
-    const result = sandbox.module.exports.translateOpenAI('Hello', 'old', ['en', 'ko']);
+    const result = sandbox.module.exports.translateOpenAI('Hello', 'old', ['en', 'ko'], undefined, undefined, 'selected-model');
     if (statuses[1] === 200) assert.equal((await result).translation, '번역');
     else await assert.rejects(result, error => error.code === 'AUTH_REQUIRED' && !error.message.includes('secret'));
     assert.equal(calls, 2); assert.equal(refreshes, 1); assert.equal(logouts, statuses[1] === 401 ? 1 : 0);
@@ -350,6 +350,8 @@ test('model catalog sends the current client version and retains every listed mo
   assert.equal(request.path, '/backend-api/codex/models?client_version=0.167.0');
   assert.equal(request.headers['ChatGPT-Account-ID'], 'test-account');
   assert.deepEqual(Array.from(models, model => model.slug), slugs);
+  assert.equal(await sandbox.module.exports.getTranslationModel('gpt-6.1-sol', false), 'gpt-6.1-terra');
+  assert.equal(await sandbox.module.exports.getTranslationModel('gpt-6.1-sol', true), 'gpt-6.1-sol');
 });
 
 test('main uses Mac preferences for settings and translation, ignoring saved and renderer targets', async () => {
@@ -361,11 +363,11 @@ test('main uses Mac preferences for settings and translation, ignoring saved and
     ...require('../lang-detect'), ...require('../translation-prompt'), AbortController,
     app: { getPreferredSystemLanguages: () => preferred },
     ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
-    store: { get: key => ({ targetLanguage: 'Japanese', openaiModel: 'gpt-6.1-sol' })[key] },
+    store: { get: key => ({ targetLanguage: 'Japanese', openaiModel: 'gpt-6.1-sol', openaiModelExplicit: true })[key] },
     doubleCopy: { isAccessibilityTrusted: () => true, getMode: () => 'command-cc' },
     currentTranslationController: null, popupWindow: null,
     getCodexToken: async () => 'token',
-    getTranslationModel: async saved => { assert.equal(saved, 'gpt-6.1-sol'); return 'session-fallback'; },
+    getTranslationModel: async (saved, explicit) => { assert.equal(explicit, true); assert.equal(saved, 'gpt-6.1-sol'); return 'session-fallback'; },
     translateOpenAI: async (text, token, pair, signal, chunk, model) => { assert.equal(model, 'session-fallback'); receivedPair = pair; return {}; },
   };
   const pairStart = source.indexOf('const getSystemLanguagePair');
@@ -403,11 +405,11 @@ test('translation fallback uses the current account catalog, caches in memory, a
   vm.runInNewContext(read('translate.js'), sandbox);
   const api = sandbox.module.exports;
   api.configureAuth({});
-  assert.equal(await api.getTranslationModel('gpt-6.1-sol'), 'gpt-6-luna');
-  assert.equal(await api.getTranslationModel('gpt-6.1-sol'), 'gpt-6-luna');
+  assert.equal(await api.getTranslationModel('gpt-6.1-sol', true), 'gpt-6-luna');
+  assert.equal(await api.getTranslationModel('gpt-6.1-sol', true), 'gpt-6-luna');
   assert.equal(requests, 1);
   token = 'pro';
-  assert.equal(await api.getTranslationModel('gpt-6.1-sol'), 'gpt-6.1-sol');
+  assert.equal(await api.getTranslationModel('gpt-6.1-sol', true), 'gpt-6.1-sol');
   assert.equal(requests, 2);
 });
 

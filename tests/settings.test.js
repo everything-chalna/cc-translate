@@ -16,7 +16,7 @@ function screen(overrides = {}, persisted = {}) {
   for (const [, id] of read('renderer/settings.html').matchAll(/id="([^"]+)"/g)) elements.set(id, element());
   for (const id of ['logoutBtn', 'cancelLoginBtn', 'retryModelsBtn']) elements.get(id).hidden = true;
   let closed = 0;
-  const settings = { systemLanguages: ['English', 'Korean'], defaultTranslationPrompt: 'Default style', translationPrompt: 'Custom style', openaiModel: 'small', ...persisted };
+  const settings = { systemLanguages: ['English', 'Korean'], defaultTranslationPrompt: 'Default style', translationPrompt: 'Custom style', openaiModel: 'small', openaiModelExplicit: true, ...persisted };
   const api = {
     getSettings: async () => ({ ...settings }), getCodexStatus: async () => ({ authorized: true }),
     getOpenAIModels: async () => ({ models: [{ slug: 'small', displayName: 'Small' }, { slug: 'large', displayName: 'Large' }] }),
@@ -31,6 +31,7 @@ function screen(overrides = {}, persisted = {}) {
   }, window: { api, addEventListener() {} },
     setTimeout: () => 1, clearTimeout() {}, setInterval() {}, ResizeObserver: class { observe() {} },
   };
+  vm.runInNewContext(read('model-selection.js'), context);
   vm.runInNewContext(read('renderer/settings.js'), context);
   return { elements, api, settings, context, closed: () => closed,
     click: id => elements.get(id).handlers.click(), change: id => elements.get(id).handlers.change() };
@@ -60,7 +61,7 @@ test('model changes save; failures restore the saved model and do not claim succ
   assert.match(s.elements.get('status').textContent, /Disk unavailable/);
 });
 
-test('missing saved model stays saved and visible until the user picks an available model', async () => {
+test('unavailable explicit choice stays saved with a hint while dropdown lists only catalog models', async () => {
   const s = screen({ getOpenAIModels: async () => ({ models: [] }),
     getCodexStatus: async () => ({ authorized: true, email: 'owner@example.com', planType: 'pro' }) }); await tick();
   assert.equal(s.elements.get('codexStatus').textContent, 'Signed in as owner@example.com (Pro)');
@@ -72,7 +73,8 @@ test('missing saved model stays saved and visible until the user picks an availa
   await s.click('retryModelsBtn');
   assert.equal(saves, 0);
   assert.equal(s.settings.openaiModel, 'small');
-  assert.equal(s.elements.get('openaiModel').value, 'small');
+  assert.equal(s.elements.get('openaiModel').value, 'replacement');
+  assert.deepEqual(s.elements.get('openaiModel').children.map(m => m.value), ['replacement']);
   assert.equal(s.elements.get('openaiModel').disabled, false);
   assert.equal(s.elements.get('openaiModelHint').textContent, "small isn't available for this account (plan Pro). Sign in with another account or pick a model.");
   s.elements.get('openaiModel').value = 'replacement';
@@ -125,20 +127,23 @@ test('late initial auth and model requests cannot overwrite new auth state', asy
   assert.match(s.elements.get('codexStatus').textContent, /Signed out/);
 });
 
-test('owner model migration replaces any saved model once, then preserves later choices', () => {
+test('migration clears forced Sol once, preserves other choices and explicitly chosen Sol', () => {
   const source = read('main.js');
   const migration = source.slice(source.indexOf('// One-time migration'), source.indexOf('// Preserve custom style'));
-  const { DEFAULT_OPENAI_MODEL } = require('../translate');
-  assert.equal(DEFAULT_OPENAI_MODEL, 'gpt-6.1-sol');
-  assert.match(source, /openaiModel: DEFAULT_OPENAI_MODEL/);
-  for (const value of [undefined, '', 'gpt-5.6-luna', 'custom-model']) {
+  for (const value of [undefined, '', 'gpt-6.1-sol', 'gpt-5.6-luna', 'custom-model']) {
     const values = { openaiModel: value };
     const store = { get: k => values[k], set: updates => Object.assign(values, updates) };
-    vm.runInNewContext(migration, { store, DEFAULT_OPENAI_MODEL });
+    vm.runInNewContext(migration, { store });
+    const explicit = Boolean(value && value !== 'gpt-6.1-sol');
+    assert.equal(values.openaiModel, explicit ? value : '');
+    assert.equal(values.openaiModelExplicit, explicit);
+    values.openaiModel = 'gpt-6.1-sol'; values.openaiModelExplicit = true;
+    vm.runInNewContext(migration, { store });
     assert.equal(values.openaiModel, 'gpt-6.1-sol');
-    values.openaiModel = 'later-choice';
-    vm.runInNewContext(migration, { store, DEFAULT_OPENAI_MODEL });
-    assert.equal(values.openaiModel, 'later-choice');
+    assert.equal(values.openaiModelExplicit, true);
+    delete values.openaiModelMidTierMigrated;
+    vm.runInNewContext(migration, { store });
+    assert.equal(values.openaiModel, 'gpt-6.1-sol');
   }
 });
 
@@ -155,6 +160,7 @@ test('main validates all settings before writing and reports disk failure', () =
   assert.ok(save(null).error);
   assert.equal(save({ targetLanguage: 'auto', openaiModel: 'small' }).success, true);
   assert.equal(values.targetLanguage, undefined);
+  assert.equal(values.openaiModelExplicit, true);
   store.set = () => { throw Error('raw filesystem error'); };
   assert.match(save({ translationPrompt: 'Formal' }).error, /Could not save settings/);
 });
@@ -171,4 +177,25 @@ test('every settings API call is exposed by preload and mapped to a main handler
     const channel = api[name]();
     assert.ok(read('main.js').includes(`"${channel}"`), `Missing main IPC: ${channel}`);
   }
+});
+
+test('automatic selection marks newest Terra, preserves catalog order and restores default after failed save', async () => {
+  const models = ['gpt-6.1-sol', 'gpt-5.6-terra', 'gpt-6.1-terra', 'gpt-6-astra'].map(slug => ({ slug }));
+  const s = screen({ getOpenAIModels: async () => ({ models }) }, { openaiModel: 'stale-default', openaiModelExplicit: false });
+  await tick();
+  const select = s.elements.get('openaiModel');
+  assert.equal(select.value, 'gpt-6.1-terra');
+  assert.deepEqual(select.children.map(m => m.value), models.map(m => m.slug));
+  assert.match(select.children[2].textContent, /중급\(기본\)/);
+  assert.equal(s.elements.get('openaiModelHint').textContent, '');
+  s.api.saveSettings = async () => ({ error: 'Disk unavailable' });
+  select.value = 'gpt-6.1-sol'; await s.change('openaiModel');
+  assert.equal(select.value, 'gpt-6.1-terra');
+  s.api.saveSettings = async updates => { Object.assign(s.settings, updates, { openaiModelExplicit: true }); return {}; };
+  select.value = 'gpt-6.1-sol'; await s.change('openaiModel');
+  await s.click('retryModelsBtn');
+  assert.equal(select.value, 'gpt-6.1-sol');
+  const reopened = screen({ getOpenAIModels: async () => ({ models }) }, s.settings);
+  await tick();
+  assert.equal(reopened.elements.get('openaiModel').value, 'gpt-6.1-sol');
 });

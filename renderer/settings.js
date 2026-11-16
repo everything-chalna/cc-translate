@@ -13,6 +13,8 @@ const logoutBtn = document.getElementById("logoutBtn");
 const retryModelsBtn = document.getElementById("retryModelsBtn");
 let defaultPrompt = "";
 let savedModel = "";
+let explicitChoice = false;
+let resolvedModel = "";
 let planType = "unknown";
 const planLabel = value => value ? value.charAt(0).toUpperCase() + value.slice(1) : "unknown";
 let modelVersion = 0;
@@ -53,6 +55,7 @@ async function loadSettings() {
     promptInput.value = settings.translationPrompt || defaultPrompt;
     refreshAccessibilityStatus(settings.accessibility);
     savedModel = settings.openaiModel || "";
+    explicitChoice = settings.openaiModelExplicit === true;
     showModel(savedModel);
     const authorized = await updateCodexStatus();
     if (authorized && !authBusy) await loadOpenAIModels(savedModel);
@@ -92,18 +95,19 @@ async function loadOpenAIModels(selectedSlug = savedModel) {
     const models = result.models || [];
     if (!models.length) throw new Error("No models are available for this account.");
     const available = models.some(m => m.slug === selectedSlug);
-    showModel(available ? "" : selectedSlug);
-    if (!available && selectedSlug) openaiModelSelect.children[0].disabled = true;
+    const defaultSlug = modelSelection.defaultModel(models);
+    resolvedModel = modelSelection.resolveModel(models, selectedSlug, explicitChoice);
+    showModel("");
     for (const m of models) {
       const opt = document.createElement("option");
       opt.value = m.slug;
-      opt.textContent = m.displayName;
+      opt.textContent = modelSelection.modelLabel(m, defaultSlug);
       opt.title = m.description;
       openaiModelSelect.appendChild(opt);
     }
-    openaiModelSelect.value = selectedSlug || models[0].slug;
+    openaiModelSelect.value = resolvedModel;
     openaiModelSelect.disabled = false;
-    openaiModelHint.textContent = !available && selectedSlug
+    openaiModelHint.textContent = explicitChoice && !available && selectedSlug
       ? `${selectedSlug} isn't available for this account (plan ${planType}). Sign in with another account or pick a model.`
       : "";
   } catch (err) {
@@ -127,10 +131,12 @@ openaiModelSelect.addEventListener("change", async () => {
     const result = await window.api.saveSettings({ openaiModel: next });
     if (result.error) throw new Error(result.error);
     savedModel = next;
+    explicitChoice = true;
+    resolvedModel = next;
     openaiModelHint.textContent = "";
     showSaved();
   } catch (err) {
-    openaiModelSelect.value = savedModel;
+    openaiModelSelect.value = resolvedModel;
     statusEl.textContent = "Could not save model: " + err.message;
   } finally {
     modelSaving = false;
