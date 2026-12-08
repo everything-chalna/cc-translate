@@ -13,11 +13,12 @@ let needsSignIn = false;
 let requestId = 0; // guard against stale translation responses
 
 
-let resizeTimer;
+let resizeTimer = null;
 function resizeToContent() {
   if (!window.api.resizePopup) return;
-  clearTimeout(resizeTimer);
+  if (resizeTimer !== null) return;
   resizeTimer = setTimeout(() => {
+    resizeTimer = null;
     translationArea.style.height = "0px";
     translationArea.style.height = Math.max(24, translationArea.scrollHeight) + "px";
     const body = document.querySelector(".body");

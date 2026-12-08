@@ -440,3 +440,30 @@ test('settings activates on ready-to-show and restores existing windows on the f
   sandbox.openSettings();
   assert.deepEqual(calls, ['app.show', 'restore', 'show', 'focus', 'app.focus']);
 });
+
+test('popup keeps growing while streamed chunks arrive faster than the resize interval', async () => {
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, { value: '', textContent: '', style: {}, scrollHeight: 24, offsetHeight: 40,
+      classList: { add() {}, remove() {}, contains() { return true; } }, addEventListener() {} });
+    return elements.get(id);
+  };
+  let onRequest, onChunk, finish;
+  const resizes = [];
+  const api = { closePopup() {}, setBusy() {}, resizePopup(h) { resizes.push(h); },
+    onTranslationRequest(fn) { onRequest = fn; }, onTranslationChunk(fn) { onChunk = fn; },
+    translate() { return new Promise(resolve => { finish = resolve; }); } };
+  const querySelector = () => ({ scrollHeight: 40, offsetHeight: 40 });
+  vm.runInNewContext(read('renderer/popup.js'), {
+    document: { getElementById: element, querySelector, addEventListener() {} }, window: { api, addEventListener() {} }, setTimeout, clearTimeout,
+  });
+  onRequest({ text: 'source', autoTranslate: true });
+  await new Promise(setImmediate);
+  for (let i = 0; i < 20; i++) {
+    element('translationArea').scrollHeight = 24 + i * 23;
+    onChunk('chunk ');
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(resizes.length >= 3, `expected several resizes during streaming, got ${resizes.length}`);
+  finish({ translation: 'done' });
+});
